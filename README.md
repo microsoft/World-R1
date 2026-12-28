@@ -4,6 +4,8 @@
 
 <h1 align="center">Reinforcing 3D Constraints for Text-to-Video Generation</h1>
 
+<h3 align="center">ICML 2026</h3>
+
 <p align="center">
   <a href="https://arxiv.org/abs/2604.24764"><img src="https://img.shields.io/badge/Paper-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="Paper"></a>
   <a href="https://aka.ms/world-r1"><img src="https://img.shields.io/badge/Project%20Page-000000?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Project Page"></a>
@@ -195,11 +197,16 @@ Unless a file states otherwise, the rest of this repository is covered by the ro
 If you find this repository useful, please cite:
 
 ```bibtex
-@article{wang2026worldr1,
-  title={World-R1: Reinforcing 3D Constraints for Text-to-Video Generation},
-  author={Wang, Weijie and He, Xiaoxuan and Gu, Youping and Zhang, Zeyu and He, Yefei and Ding, Yanbo and Hu, Xirui and Chen, Donny Y. and He, Zhiyuan and Yang, Yuqing and Yang, Yifan and Zhuang, Bohan},
-  journal={arXiv preprint arXiv:2604.24764},
-  year={2026}
+@inproceedings{wang2026worldr1,
+  title     = {World-R1: Reinforcing 3{D} Constraints for Text-to-Video Generation},
+  author    = {Wang, Weijie and He, Xiaoxuan and Gu, Youping and Yang, Yifan and Zhang, Zeyu and He, Yefei and Ding, Yanbo and Hu, Xirui and Chen, Donny Y. and He, Zhiyuan and Yang, Yuqing and Zhuang, Bohan},
+  booktitle = {Proceedings of the 43rd International Conference on Machine Learning (ICML)},
+  series    = {Proceedings of Machine Learning Research},
+  volume    = {306},
+  pages     = {126569--126597},
+  year      = {2026},
+  publisher = {PMLR},
+  url       = {https://proceedings.mlr.press/v306/wang26bs.html}
 }
 ```
 
