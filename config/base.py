@@ -1,3 +1,5 @@
+"""Base configuration schema for World-R1 training and evaluation."""
+
 import ml_collections
 
 
@@ -5,124 +7,162 @@ def get_config():
     config = ml_collections.ConfigDict()
 
     ###### General ######
-    # run name for wandb logging and checkpoint saving -- if not provided, will be auto-generated based on the datetime.
+    # Run name for logging and checkpoint saving; auto-generated from datetime if empty.
     config.run_name = ""
-    # random seed for reproducibility.
+    # Random seed for reproducibility.
     config.seed = 42
-    # top-level logging directory for checkpoint saving.
+    # Top-level logging directory.
     config.logdir = "logs"
-    # number of epochs between saving model checkpoints.
+    # Save directory for checkpoints and logs.
+    config.save_dir = ""
+    # Optional checkpoint directory (or parent run directory, or "auto") to resume training from.
+    config.resume_from = ""
+    # Number of outer epochs to train.
+    config.num_epochs = 100000
+    # Number of epochs between saving model checkpoints.
     config.save_freq = 20
-    # number of epochs between evaluating the model.
+    # Number of epochs between evaluating the model.
     config.eval_freq = 20
-    # number of checkpoints to keep before overwriting old ones.
+    # Whether to run a baseline evaluation at step 0 before any policy updates.
+    config.eval_at_start = False
+    # Offload frozen text encoder to CPU between prompt encodings (saves ~11GB VRAM for Wan UMT5).
+    config.offload_text_encoder = False
+    # Number of checkpoints to keep before pruning oldest ones.
     config.num_checkpoint_limit = 5
-    # mixed precision training. options are "fp16", "bf16", and "no". half-precision speeds up training significantly.
-    config.mixed_precision = "fp16"
-    # allow tf32 on Ampere GPUs, which can speed up training.
+    # Mixed precision training: "fp16", "bf16", or "no".
+    config.mixed_precision = "bf16"
+    # Allow TF32 on Ampere+ GPUs.
     config.allow_tf32 = True
-    # whether or not to use LoRA.
+    # Whether to use LoRA adapters on the video transformer.
     config.use_lora = True
-    # video model backend: "wan" or "cogvideox".
+    # Video model backend: "wan" or "cogvideox".
     config.model_family = "wan"
-    # max token length for prompt encoding / prompt-id logging.
+    # Max token length for prompt encoding / prompt-id logging.
     config.text_max_length = 512
+    # Dataset directory containing train.txt, test.txt, and optional dynamic.txt.
     config.dataset = ""
+    # Video spatial/temporal geometry.
     config.resolution = 768
+    config.height = 480
+    config.width = 832
+    config.frames = 81
+    # Whether to enable W&B logging (automatically disabled if WANDB_MODE=disabled or wandb unavailable).
+    config.use_wandb = True
+    # Reserved flag from Flow-GRPO configs.
+    config.diffusion_loss = True
 
     ###### Pretrained Model ######
     config.pretrained = pretrained = ml_collections.ConfigDict()
-    # base model to load. either a path to a local directory, or a model name from the HuggingFace model hub.
-    pretrained.model = "runwayml/stable-diffusion-v1-5"
-    # revision of the model to load.
+    pretrained.model = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
     pretrained.revision = "main"
 
     ###### Sampling ######
     config.sample = sample = ml_collections.ConfigDict()
-    # number of sampler inference steps for collecting dataset.
+    # Number of denoising steps during training rollouts.
     sample.num_steps = 40
-    # number of sampler inference steps for evaluation.
+    # Number of denoising steps during evaluation.
     sample.eval_num_steps = 40
-    # classifier-free guidance weight. 1.0 is no guidance.
-    sample.guidance_scale = 4.5
-    # batch size (per GPU!) to use for sampling.
+    # Classifier-free guidance scale (1.0 disables CFG).
+    sample.guidance_scale = 5.0
+    # Batch size per GPU during rollout sampling.
     sample.train_batch_size = 1
-    sample.num_image_per_prompt = 1
+    # Number of rollouts generated per unique prompt across the distributed group.
+    sample.num_image_per_prompt = 2
+    # Batch size per GPU during evaluation.
     sample.test_batch_size = 1
-    # number of batches to sample per epoch. the total number of samples per epoch is `num_batches_per_epoch *
-    # batch_size * num_gpus`.
+    # Optional cap on evaluation batches per rank (0 = evaluate full test set).
+    sample.max_eval_batches = 0
+    # Number of rollout batches collected per GPU per outer epoch.
     sample.num_batches_per_epoch = 2
-    # Whether use all samples in a batch to compute std
+    # Number of repeated rollout calls per sampled prompt batch.
+    sample.sample_time_per_prompt = 1
+    # Whether to normalize advantages using global std across all prompts in the epoch.
     sample.global_std = True
-    # noise level
+    # Flow-SDE / DDIM stochasticity scale `a` (> 0 enables step-level SDE exploration during training).
     sample.noise_level = 0.7
-    # Whether to use the same noise for the same prompt
+    # MixGRPO hybrid SDE-ODE window size (0 = SDE on all steps; > 0 = contiguous SDE window only).
+    sample.sde_window_size = 0
+    # Inclusive-exclusive [min_step, max_step) range for sampling the MixGRPO SDE window (0, 0 = full range).
+    sample.sde_window_range = (0, 0)
+    # Whether to save training rollout MP4 videos to disk on main rank.
+    sample.save_rl_videos = True
+    # Whether to save evaluation MP4 videos to `{save_dir}/eval_videos/step_{step}` on main rank.
+    sample.save_eval_videos = False
+    # Whether to reuse the same initial latent noise for identical prompts within an epoch.
     sample.same_latent = False
-    
+    # Optional per-step KL penalty reward coefficient during rollout.
+    sample.kl_reward = 0.0
+    # Whether to run deterministic ODE sampling during evaluation.
+    sample.deterministic_eval = True
+    # Camera-aware noise warping controls.
+    sample.remove_camera_keywords = False
+    sample.force_camera_movement = ""
+    sample.noise_wrap_compute_dtype = "fp32"
+    sample.noise_downtemp_interp = "nearest"
+    sample.noise_downspatial_mode = "resize_noise"
+    sample.noise_degradation = 0.35
+    sample.noise_wrap_flow_scale = 16
+    sample.wrap_strength = 0.45
+    sample.wrap_injection_mode = "stepwise_delta"
+    sample.delta_lowpass_kernel = 9
+    sample.stepwise_guidance_steps = 8
+
     ###### Training ######
     config.train = train = ml_collections.ConfigDict()
-    # batch size (per GPU!) to use for training.
+    # Micro-batch size per GPU during PPO/GRPO policy updates.
     train.batch_size = 1
-    # whether to use the 8bit Adam optimizer from bitsandbytes.
+    # Whether to use bitsandbytes 8-bit AdamW.
     train.use_8bit_adam = False
-    # learning rate.
+    # Learning rate.
     train.learning_rate = 3e-4
-    # Adam beta1.
     train.adam_beta1 = 0.9
-    # Adam beta2.
     train.adam_beta2 = 0.999
-    # Adam weight decay.
     train.adam_weight_decay = 1e-4
-    # Adam epsilon.
     train.adam_epsilon = 1e-8
-    # number of gradient accumulation steps. the effective batch size is `batch_size * num_gpus *
-    # gradient_accumulation_steps`.
+    # Gradient accumulation steps (in micro-batches; multiplied by num_train_timesteps inside trainer).
     train.gradient_accumulation_steps = 1
-    # maximum gradient norm for gradient clipping.
+    # Max gradient norm for clipping.
     train.max_grad_norm = 1.0
-    # number of inner epochs per outer epoch. each inner epoch is one iteration through the data collected during one
-    # outer epoch's round of sampling.
+    # Number of inner PPO passes over the collected epoch rollouts.
     train.num_inner_epochs = 1
-    # whether or not to use classifier-free guidance during training. if enabled, the same guidance scale used during
-    # sampling will be used during training.
+    # Whether to apply CFG during policy log-prob recomputation.
     train.cfg = True
-    # clip advantages to the range [-adv_clip_max, adv_clip_max].
-    train.adv_clip_max = 5
-    # the PPO clip range.
+    # Compute unconditional CFG branch under torch.no_grad() during training (exact ratio, ~45% faster backward).
+    train.cfg_uncond_no_grad = False
+    # Enable gradient checkpointing on transformer during training.
+    train.gradient_checkpointing = True
+    # Clip advantages to [-adv_clip_max, adv_clip_max].
+    train.adv_clip_max = 5.0
+    # PPO clip range epsilon.
     train.clip_range = 1e-4
-    # the fraction of timesteps to train on. if set to less than 1.0, the model will be trained on a subset of the
-    # timesteps for each sample. this will speed up training but reduce the accuracy of policy gradient estimates.
+    # Fraction of denoising timesteps randomly sampled per rollout for policy updates.
     train.timestep_fraction = 1.0
-    # kl ratio
+    # Reference KL regularization weight (0 disables reference adapter pass).
     train.beta = 0.0
-    # pretrained lora path
-    train.lora_path = None
-    # save ema model
+    # Optional SFT auxiliary loss weight.
+    train.sft = 0.0
+    train.sft_batch_size = 3
+    # Optional pretrained LoRA adapter directory to initialize from.
+    train.lora_path = ""
+    # Maintain EMA shadow weights for evaluation/checkpointing.
     train.ema = False
+    train.ema_decay = 0.9
+    train.ema_update_interval = 8
 
-    ###### Prompt Function ######
-    # prompt function to use. see `prompts.py` for available prompt functions.
-    config.prompt_fn = "imagenet_animals"
-    # kwargs to pass to the prompt function.
+    ###### Prompt & Reward ######
+    config.prompt_fn = "general_ocr"
     config.prompt_fn_kwargs = {}
-
-    ###### Reward Function ######
-    # reward function to use. see `rewards.py` for available reward functions.
     config.reward_fn = ml_collections.ConfigDict()
-    config.save_dir = ''
 
     ###### Per-Prompt Stat Tracking ######
     config.per_prompt_stat_tracking = True
 
     ###### Dynamic Training ######
     config.dynamic_training = dynamic_training = ml_collections.ConfigDict()
-    # Enable dynamic training
     dynamic_training.enabled = False
-    # Train on main dataset for this many steps, then switch to dynamic dataset
     dynamic_training.main_steps = 100
-    # Train on dynamic dataset for this many steps, then switch back to main dataset
     dynamic_training.dynamic_steps = 50
-    # 3D-aware rewards to skip for dynamic data in the released World-R1 code.
+    # Reward keys skipped for dynamic prompts (evaluated per item, not per batch).
     dynamic_training.skip_3d_rewards = ["reward_3d"]
 
     return config

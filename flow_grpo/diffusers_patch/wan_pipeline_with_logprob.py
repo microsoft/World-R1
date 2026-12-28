@@ -1,42 +1,97 @@
-"""Wan rollout helpers adapted for World-R1 training.
+"""Wan Flow-GRPO rollout and SDE log-probability utilities for World-R1.
 
-Source note:
-- The log-prob / SDE rollout path is adapted from Flow-GRPO.
-- The released file keeps only the Wan-specific path required by World-R1.
+Key guarantees:
+- Training rollouts (`deterministic=False` and `noise_level > 0`) sample from the
+  reverse Flow-SDE with step-level stochasticity scaled by `noise_level`, and
+  compute exact transition log-probabilities under the same kernel used in
+  `compute_log_prob`.
+- Deterministic evaluation (`deterministic=True` or `noise_level <= 0`) uses the
+  scheduler's deterministic ODE path (e.g., UniPC / Euler ODE).
+- `kl_reward > 0` properly batches CFG conditioning and uses `torch.allclose`
+  rather than tensor boolean assertions.
 """
 
+from __future__ import annotations
+
 import contextlib
-from typing import Any, Callable, Dict, List, Optional, Union, Tuple
+import math
+import os
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
 import torch
 from diffusers.callbacks import MultiPipelineCallbacks, PipelineCallback
-from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 from diffusers.utils.torch_utils import randn_tensor
-import math
-import numpy as np
-import os
+
 try:
-    from flow_grpo.diffusers_patch.noise_visualizer import (
-        noise_to_rgb,
-        save_video_mp4,
-    )
+    from diffusers.pipelines.wan.pipeline_wan import WanPipelineOutput
+except ImportError:  # pragma: no cover - fallback for minimal diffusers builds
+
+    @dataclass
+    class WanPipelineOutput:
+        frames: Any
+
+
+try:
+    from flow_grpo.diffusers_patch.noise_visualizer import noise_to_rgb, save_video_mp4
+
     VISUALIZATION_AVAILABLE = True
 except ImportError:
     VISUALIZATION_AVAILABLE = False
 
 
-def _gaussian_log_prob(sample: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
+def _gaussian_log_prob(
+    sample: torch.Tensor,
+    mean: torch.Tensor,
+    std: torch.Tensor,
+) -> torch.Tensor:
+    """Compute per-sample mean Gaussian log-density over all non-batch dimensions."""
+    while std.ndim < sample.ndim:
+        std = std.unsqueeze(-1)
+
+    safe_std = std.clamp_min(1e-8)
+    two_pi = torch.as_tensor(2.0 * math.pi, device=sample.device, dtype=sample.dtype)
     log_prob = (
-        -((sample.detach() - mean) ** 2) / (2 * (std**2))
-        - torch.log(std)
-        - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi, device=sample.device, dtype=sample.dtype)))
+        -((sample.detach() - mean) ** 2) / (2.0 * (safe_std**2))
+        - torch.log(safe_std)
+        - 0.5 * torch.log(two_pi)
     )
+    zero_var_mask = std <= 1e-8
+    if zero_var_mask.any():
+        log_prob = torch.where(zero_var_mask, torch.zeros_like(log_prob), log_prob)
     return log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
 
 
-def _cache_context_or_null(model, name: str):
+def _cache_context_or_null(model: Any, name: str):
     if hasattr(model, "cache_context"):
         return model.cache_context(name)
     return contextlib.nullcontext()
+
+
+def _resolve_step_indices(scheduler: Any, timestep: Union[float, int, torch.Tensor]) -> List[int]:
+    """Map scalar or batch timesteps to indices in `scheduler.timesteps`."""
+    if not torch.is_tensor(timestep):
+        ts = torch.as_tensor([timestep], dtype=torch.float32)
+    else:
+        ts = timestep.detach().reshape(-1)
+
+    sched_ts = getattr(scheduler, "timesteps", None)
+    indices: List[int] = []
+    for t_val in ts:
+        idx: Optional[int] = None
+        if hasattr(scheduler, "index_for_timestep"):
+            try:
+                idx = int(scheduler.index_for_timestep(t_val))
+            except Exception:
+                idx = None
+        if idx is None:
+            if sched_ts is None:
+                raise ValueError("Scheduler has no `timesteps`; call `set_timesteps()` first.")
+            diffs = (sched_ts.to(device=t_val.device, dtype=torch.float32) - t_val.float()).abs()
+            idx = int(torch.argmin(diffs).item())
+        indices.append(idx)
+    return indices
 
 
 def _save_latents_vis(
@@ -52,19 +107,8 @@ def _save_latents_vis(
     scale: float = 6.0,
     normalize: str = "none",
     save_delta: bool = False,
-):
-    """
-    Helper function to save latents visualization.
-
-    Args:
-        latents: Latent tensor [B, C, T, H, W] or [C, T, H, W]
-        output_dir: Output directory
-        step: Step number
-        name: Name for the output file
-        max_frames: Maximum frames to save
-        fps: Video frame rate
-        upsample_size: Optional (height, width) to upsample
-    """
+) -> None:
+    """Save latent tensor visualization as MP4 and .npy snapshots."""
     if not VISUALIZATION_AVAILABLE:
         return
 
@@ -80,47 +124,30 @@ def _save_latents_vis(
         raise ValueError(f"Unknown `normalize` mode: {normalize!r}")
 
     try:
-        # Handle batch dimension
-        if latents.ndim == 5:
-            latent = latents[0]  # Take first batch
-        else:
-            latent = latents
+        latent = latents[0] if latents.ndim == 5 else latents
+        _, num_t, _, _ = latent.shape
 
-        # latent: [C, T, H, W]
-        C, T, H, W = latent.shape
+        global_mean = float(latent.mean().item()) if normalize == "global_std" else 0.0
+        global_std = float(latent.std().item()) if normalize == "global_std" else 1.0
 
-        if normalize == "global_std":
-            global_mean = float(latent.mean().item())
-            global_std = float(latent.std().item())
-
-        # Limit number of frames
-        if T > max_frames:
-            indices = torch.linspace(0, T - 1, max_frames).long()
+        if num_t > max_frames:
+            indices = torch.linspace(0, num_t - 1, max_frames).long()
             latent = latent[:, indices]
-            T = max_frames
 
         def _render_video(tensor_cthw: torch.Tensor, out_name: str) -> None:
             frames = []
-            for t in range(tensor_cthw.shape[1]):
-                # Get frame: [C, H, W]
-                # NumPy doesn't support bfloat16; cast to float32 before converting.
-                frame = tensor_cthw[:, t, :, :].float().cpu().numpy()
+            for t_idx in range(tensor_cthw.shape[1]):
+                frame = tensor_cthw[:, t_idx, :, :].float().cpu().numpy()
                 if normalize == "global_std":
                     frame = (frame - global_mean) / (global_std + 1e-6)
                 else:
                     frame = _normalize_frame(frame)
-
-                # Convert to [H, W, C]
                 frame = frame.transpose(1, 2, 0)
-                # Convert to RGB
                 frame_rgb = noise_to_rgb(frame, channels=list(channels), scale=scale)
-
-                # Upsample if requested
                 if upsample_size is not None:
                     try:
                         import cv2
 
-                        interp = cv2.INTER_LINEAR
                         if upsample_interp == "nearest":
                             interp = cv2.INTER_NEAREST
                         elif upsample_interp == "linear":
@@ -134,86 +161,109 @@ def _save_latents_vis(
                         )
                     except ImportError:
                         pass
+                frames.append((np.clip(frame_rgb, 0, 1) * 255).astype(np.uint8))
 
-                # Convert to uint8
-                frame_uint8 = (np.clip(frame_rgb, 0, 1) * 255).astype(np.uint8)
-                frames.append(frame_uint8)
-
-            # Save video + numpy snapshot
-            video_path = os.path.join(output_dir, f"{out_name}.mp4")
-            save_video_mp4(frames, video_path, fps=fps)
-
-            npy_path = os.path.join(output_dir, f"{out_name}.npy")
-            np.save(npy_path, tensor_cthw.float().cpu().numpy().astype(np.float16))
+            save_video_mp4(frames, os.path.join(output_dir, f"{out_name}.mp4"), fps=fps)
+            np.save(
+                os.path.join(output_dir, f"{out_name}.npy"),
+                tensor_cthw.float().cpu().numpy().astype(np.float16),
+            )
 
         _render_video(latent, name)
-
         if save_delta and latent.shape[1] > 1:
-            delta = latent[:, 1:] - latent[:, :-1]
-            _render_video(delta, f"{name}_delta")
-
-    except Exception as e:
-        print(f"Warning: Failed to save visualization at step {step}: {e}")
+            _render_video(latent[:, 1:] - latent[:, :-1], f"{name}_delta")
+    except Exception as exc:
+        print(f"Warning: Failed to save visualization at step {step}: {exc}")
 
 
 def sde_step_with_logprob(
-    self: UniPCMultistepScheduler,
+    self: Any,
     model_output: torch.FloatTensor,
-    timestep: Union[float, torch.FloatTensor],
+    timestep: Union[float, int, torch.FloatTensor],
     sample: torch.FloatTensor,
+    noise_level: float = 0.7,
     prev_sample: Optional[torch.FloatTensor] = None,
-    generator: Optional[torch.Generator] = None,
+    generator: Optional[Union[torch.Generator, Sequence[torch.Generator]]] = None,
+    deterministic: Optional[bool] = None,
     determistic: bool = False,
     return_pixel_log_prob: bool = False,
-    return_dt_and_std_dev_t: bool = False
+    return_dt_and_std_dev_t: bool = False,
 ):
+    """Reverse Flow-SDE step with exact Gaussian transition log-probability.
+
+    Implements the standard Flow-GRPO rectified-flow reverse SDE:
+        sigma_safe = sigma_max if sigma == 1 else sigma
+        std_dev_t  = sqrt(sigma / (1 - sigma_safe)) * noise_level
+        dt         = sigma_prev - sigma  (< 0)
+        mean       = x_t * (1 + std_dev_t^2 / (2 * sigma) * dt)
+                   + v_t * (1 + std_dev_t^2 * (1 - sigma) / (2 * sigma)) * dt
+        step_std   = std_dev_t * sqrt(-dt)
+        x_{t-1}    = mean + step_std * eps
+
+    When `deterministic=True` or `noise_level <= 0`, reduces to deterministic
+    Euler ODE (`mean = x_t + dt * v_t`, zero step noise).
     """
-    Predict the sample from the previous timestep by reversing the SDE. This function propagates the flow
-    process from the learned model outputs (most often the predicted velocity).
+    del return_pixel_log_prob  # preserved for call-site compatibility
 
-    Args:
-        model_output (`torch.FloatTensor`):
-            The direct output from learned flow model.
-        timestep (`float`):
-            The current discrete timestep in the diffusion chain.
-        sample (`torch.FloatTensor`):
-            A current instance of a sample created by the diffusion process.
-        generator (`torch.Generator`, *optional*):
-            A random number generator.
-    """
-    # prev_sample_mean, we must convert all variable to fp32
-    model_output=model_output.float()
-    sample=sample.float()
-    if prev_sample is not None:
-        prev_sample=prev_sample.float()
-        
-    step_index = [self.index_for_timestep(t) for t in timestep]
-    prev_step_index = [step + 1 for step in step_index]
-
-    self.sigmas = self.sigmas.to(sample.device)
-    sigma = self.sigmas[step_index].view(-1, 1, 1, 1, 1)
-    sigma_prev = self.sigmas[prev_step_index].view(-1, 1, 1, 1, 1)
-    sigma_max = self.sigmas[0].item()
-    sigma_min = self.sigmas[-1].item()
-    dt = sigma_prev - sigma
-
-    std_dev_t = sigma_min + (sigma_max - sigma_min) * sigma
-    scheduler_is_deterministic = not getattr(getattr(self, "config", object()), "stochastic_sampling", False)
-    if scheduler_is_deterministic:
-        prev_sample_mean = sample + dt * model_output
-    else:
-        prev_sample_mean = sample * (1 + std_dev_t**2 / (2 * sigma) * dt) + model_output * (
-            1 + std_dev_t**2 * (1 - sigma) / (2 * sigma)
-        ) * dt
-
+    is_deterministic = determistic if deterministic is None else bool(deterministic)
+    noise_scale = float(noise_level)
     if prev_sample is not None and generator is not None:
         raise ValueError(
-            "Cannot pass both generator and prev_sample. Please make sure that either `generator` or"
-            " `prev_sample` stays `None`."
+            "Cannot pass both `generator` and `prev_sample`. Ensure at least one is `None`."
         )
 
+    model_output = model_output.float()
+    sample = sample.float()
+    if prev_sample is not None:
+        prev_sample = prev_sample.float()
+
+    step_indices = _resolve_step_indices(self, timestep)
+    if len(step_indices) == 1 and sample.shape[0] > 1:
+        step_indices = step_indices * sample.shape[0]
+    elif len(step_indices) != sample.shape[0]:
+        raise ValueError(
+            f"Batch size mismatch: got {len(step_indices)} timesteps for batch of size {sample.shape[0]}."
+        )
+
+    sigmas = self.sigmas.to(device=sample.device, dtype=torch.float32)
+    step_idx_tensor = torch.as_tensor(step_indices, device=sample.device, dtype=torch.long)
+    sigma = sigmas[step_idx_tensor]
+    next_idx_tensor = step_idx_tensor + 1
+    in_bounds = next_idx_tensor < sigmas.shape[0]
+    sigma_prev = torch.where(
+        in_bounds,
+        sigmas[next_idx_tensor.clamp_max(sigmas.shape[0] - 1)],
+        torch.zeros_like(sigma),
+    )
+
+    view_shape = (-1,) + (1,) * (sample.ndim - 1)
+    sigma = sigma.view(view_shape)
+    sigma_prev = sigma_prev.view(view_shape)
+    dt = sigma_prev - sigma  # negative during denoising
+    sqrt_neg_dt = torch.sqrt((-dt).clamp_min(0.0))
+
+    # Avoid singularity at sigma == 1.0 by using the second sigma value (standard Flow-GRPO trick).
+    sigma_max = sigmas[1].item() if sigmas.shape[0] > 1 else min(float(sigmas[0].item()), 0.999)
+    sigma_max = min(max(float(sigma_max), 1e-4), 1.0 - 1e-4)
+    sigma_for_denom = torch.where(sigma >= 1.0 - 1e-6, torch.full_like(sigma, sigma_max), sigma)
+    sigma_safe_pos = sigma.clamp_min(1e-5)
+
+    use_sde = (not is_deterministic) and (noise_scale > 0.0)
+    if use_sde:
+        std_dev_t = torch.sqrt(sigma_safe_pos / (1.0 - sigma_for_denom).clamp_min(1e-5)) * noise_scale
+        drift_coeff = (std_dev_t**2) / (2.0 * sigma_safe_pos)
+        prev_sample_mean = (
+            sample * (1.0 + drift_coeff * dt)
+            + model_output * (1.0 + drift_coeff * (1.0 - sigma)) * dt
+        )
+    else:
+        std_dev_t = torch.zeros_like(sigma)
+        prev_sample_mean = sample + dt * model_output
+
+    step_std = std_dev_t * sqrt_neg_dt
+
     if prev_sample is None:
-        if determistic or scheduler_is_deterministic:
+        if not use_sde:
             prev_sample = prev_sample_mean
         else:
             variance_noise = randn_tensor(
@@ -222,32 +272,62 @@ def sde_step_with_logprob(
                 device=model_output.device,
                 dtype=model_output.dtype,
             )
-            prev_sample = prev_sample_mean + std_dev_t * torch.sqrt(-1 * dt) * variance_noise
+            prev_sample = prev_sample_mean + step_std * variance_noise
 
-    log_prob = (
-        -((prev_sample.detach() - prev_sample_mean) ** 2) / (2 * ((std_dev_t * torch.sqrt(-1 * dt)) ** 2 + 1e-12))
-        - torch.log(std_dev_t * torch.sqrt(-1 * dt) + 1e-12)
-        - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi)))
-    )
+    log_prob = _gaussian_log_prob(prev_sample, prev_sample_mean, step_std)
 
-    # mean along all but batch dimension
-    log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
-        
     if return_dt_and_std_dev_t:
-        return prev_sample, log_prob, prev_sample_mean, std_dev_t, torch.sqrt(-1*dt)
-    return prev_sample, log_prob, prev_sample_mean, std_dev_t * torch.sqrt(-1*dt)
+        return prev_sample, log_prob, prev_sample_mean, std_dev_t, sqrt_neg_dt
+    return prev_sample, log_prob, prev_sample_mean, step_std
 
+
+def _predict_wan_velocity(
+    current_model: Any,
+    latent_model_input: torch.Tensor,
+    timestep: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    negative_prompt_embeds: Optional[torch.Tensor],
+    do_cfg: bool,
+    guidance_scale: float,
+    attention_kwargs: Optional[Dict[str, Any]],
+) -> torch.Tensor:
+    with _cache_context_or_null(current_model, "cond"):
+        noise_pred = current_model(
+            hidden_states=latent_model_input,
+            timestep=timestep,
+            encoder_hidden_states=prompt_embeds,
+            attention_kwargs=attention_kwargs,
+            return_dict=False,
+        )[0]
+
+    if do_cfg:
+        if negative_prompt_embeds is None:
+            raise ValueError("`negative_prompt_embeds` must be provided when CFG is enabled.")
+        with _cache_context_or_null(current_model, "uncond"):
+            noise_uncond = current_model(
+                hidden_states=latent_model_input,
+                timestep=timestep,
+                encoder_hidden_states=negative_prompt_embeds,
+                attention_kwargs=attention_kwargs,
+                return_dict=False,
+            )[0]
+        noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+
+    return noise_pred
+
+
+@torch.no_grad()
 def wan_pipeline_with_logprob(
-    self,
-    prompt: Union[str, List[str]] = None,
-    negative_prompt: Union[str, List[str]] = None,
+    self: Any,
+    prompt: Optional[Union[str, List[str]]] = None,
+    negative_prompt: Optional[Union[str, List[str]]] = None,
     height: int = 480,
     width: int = 832,
     num_frames: int = 81,
     num_inference_steps: int = 50,
     guidance_scale: float = 5.0,
     guidance_scale_2: Optional[float] = None,
-    num_videos_per_prompt: Optional[int] = 1,
+    num_videos_per_prompt: int = 1,
     generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
     latents: Optional[torch.Tensor] = None,
     prompt_embeds: Optional[torch.Tensor] = None,
@@ -258,89 +338,34 @@ def wan_pipeline_with_logprob(
     callback_on_step_end: Optional[
         Union[Callable[[int, int, Dict], None], PipelineCallback, MultiPipelineCallbacks]
     ] = None,
-    callback_on_step_end_tensor_inputs: List[str] = ["latents"],
+    callback_on_step_end_tensor_inputs: Optional[List[str]] = None,
     max_sequence_length: int = 512,
+    noise_level: float = 0.7,
+    deterministic: Optional[bool] = None,
     determistic: bool = False,
+    sde_step_indices: Optional[Sequence[int]] = None,
     kl_reward: float = 0.0,
     return_pixel_log_prob: bool = False,
     use_camera_trajectory: bool = False,
-    save_latents_vis: bool = True,  # Save prepared latents visualization (before inference)
+    save_latents_vis: bool = False,
     vis_output_dir: Optional[str] = None,
     vis_fps: int = 12,
     vis_max_frames: int = 16,
     vis_upsample_size: Optional[Tuple[int, int]] = None,
     vis_upsample_interp: str = "nearest",
-    vis_noise_scale: float = 5.0,  # Match reference visualization: /5+.5
-    vis_normalize: str = "none",  # "none" preserves temporal motion pattern; "per_frame_std" destroys it
+    vis_noise_scale: float = 5.0,
+    vis_normalize: str = "none",
     vis_save_delta: bool = True,
 ):
-    r"""
-    The call function to the pipeline for generation.
+    """Run Wan denoising rollout while recording latent trajectory, SDE log-probs, and optional KL."""
+    is_deterministic = determistic if deterministic is None else bool(deterministic)
 
-    Args:
-        prompt (`str` or `List[str]`, *optional*):
-            The prompt or prompts to guide the image generation. If not defined, one has to pass `prompt_embeds`.
-            instead.
-        height (`int`, defaults to `480`):
-            The height in pixels of the generated image.
-        width (`int`, defaults to `832`):
-            The width in pixels of the generated image.
-        num_frames (`int`, defaults to `81`):
-            The number of frames in the generated video.
-        num_inference_steps (`int`, defaults to `50`):
-            The number of denoising steps. More denoising steps usually lead to a higher quality image at the
-            expense of slower inference.
-        guidance_scale (`float`, defaults to `5.0`):
-            Guidance scale as defined in [Classifier-Free Diffusion Guidance](https://arxiv.org/abs/2207.12598).
-            `guidance_scale` is defined as `w` of equation 2. of [Imagen
-            Paper](https://arxiv.org/pdf/2205.11487.pdf). Guidance scale is enabled by setting `guidance_scale >
-            1`. Higher guidance scale encourages to generate images that are closely linked to the text `prompt`,
-            usually at the expense of lower image quality.
-        num_videos_per_prompt (`int`, *optional*, defaults to 1):
-            The number of images to generate per prompt.
-        generator (`torch.Generator` or `List[torch.Generator]`, *optional*):
-            A [`torch.Generator`](https://pytorch.org/docs/stable/generated/torch.Generator.html) to make
-            generation deterministic.
-        latents (`torch.Tensor`, *optional*):
-            Pre-generated noisy latents sampled from a Gaussian distribution, to be used as inputs for image
-            generation. Can be used to tweak the same generation with different prompts. If not provided, a latents
-            tensor is generated by sampling using the supplied random `generator`.
-        prompt_embeds (`torch.Tensor`, *optional*):
-            Pre-generated text embeddings. Can be used to easily tweak text inputs (prompt weighting). If not
-            provided, text embeddings are generated from the `prompt` input argument.
-        output_type (`str`, *optional*, defaults to `"pil"`):
-            The output format of the generated image. Choose between `PIL.Image` or `np.array`.
-        return_dict (`bool`, *optional*, defaults to `True`):
-            Whether or not to return a [`WanPipelineOutput`] instead of a plain tuple.
-        attention_kwargs (`dict`, *optional*):
-            A kwargs dictionary that if specified is passed along to the `AttentionProcessor` as defined under
-            `self.processor` in
-            [diffusers.models.attention_processor](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/attention_processor.py).
-        callback_on_step_end (`Callable`, `PipelineCallback`, `MultiPipelineCallbacks`, *optional*):
-            A function or a subclass of `PipelineCallback` or `MultiPipelineCallbacks` that is called at the end of
-            each denoising step during the inference. with the following arguments: `callback_on_step_end(self:
-            DiffusionPipeline, step: int, timestep: int, callback_kwargs: Dict)`. `callback_kwargs` will include a
-            list of all tensors as specified by `callback_on_step_end_tensor_inputs`.
-        callback_on_step_end_tensor_inputs (`List`, *optional*):
-            The list of tensor inputs for the `callback_on_step_end` function. The tensors specified in the list
-            will be passed as `callback_kwargs` argument. You will only be able to include variables listed in the
-            `._callback_tensor_inputs` attribute of your pipeline class.
-        autocast_dtype (`torch.dtype`, *optional*, defaults to `torch.bfloat16`):
-            The dtype to use for the torch.amp.autocast.
-
-    Examples:
-
-    Returns:
-        [`~WanPipelineOutput`] or `tuple`:
-            If `return_dict` is `True`, [`WanPipelineOutput`] is returned, otherwise a `tuple` is returned where
-            the first element is a list with the generated images and the second element is a list of `bool`s
-            indicating whether the corresponding generated image contains "not-safe-for-work" (nsfw) content.
-    """
-
+    if callback_on_step_end_tensor_inputs is None:
+        callback_on_step_end_tensor_inputs = ["latents"]
     if isinstance(callback_on_step_end, (PipelineCallback, MultiPipelineCallbacks)):
         callback_on_step_end_tensor_inputs = callback_on_step_end.tensor_inputs
 
-    # 1. Check inputs. Raise error if not correct
+    # 1. Validate inputs
     self.check_inputs(
         prompt,
         negative_prompt,
@@ -352,9 +377,6 @@ def wan_pipeline_with_logprob(
     )
 
     if num_frames % self.vae_scale_factor_temporal != 1:
-        print(
-            f"`num_frames - 1` has to be divisible by {self.vae_scale_factor_temporal}. Rounding to the nearest number."
-        )
         num_frames = num_frames // self.vae_scale_factor_temporal * self.vae_scale_factor_temporal + 1
     num_frames = max(num_frames, 1)
 
@@ -366,7 +388,7 @@ def wan_pipeline_with_logprob(
 
     device = self._execution_device
 
-    # 2. Define call parameters
+    # 2. Batch size
     if prompt is not None and isinstance(prompt, str):
         batch_size = 1
     elif prompt is not None and isinstance(prompt, list):
@@ -374,7 +396,7 @@ def wan_pipeline_with_logprob(
     else:
         batch_size = prompt_embeds.shape[0]
 
-    # 3. Encode input prompt
+    # 3. Encode prompt
     prompt_embeds, negative_prompt_embeds = self.encode_prompt(
         prompt=prompt,
         negative_prompt=negative_prompt,
@@ -386,10 +408,12 @@ def wan_pipeline_with_logprob(
         device=device,
     )
 
-    transformer_dtype = self.transformer.dtype
     transformer_2 = getattr(self, "transformer_2", None)
-    if transformer_2 is not None:
-        transformer_dtype = self.transformer.dtype if self.transformer is not None else transformer_2.dtype
+    transformer_dtype = (
+        self.transformer.dtype
+        if self.transformer is not None
+        else transformer_2.dtype
+    )
     prompt_embeds = prompt_embeds.to(transformer_dtype)
     if negative_prompt_embeds is not None:
         negative_prompt_embeds = negative_prompt_embeds.to(transformer_dtype)
@@ -398,21 +422,13 @@ def wan_pipeline_with_logprob(
     self.scheduler.set_timesteps(num_inference_steps, device=device)
     timesteps = self.scheduler.timesteps
 
-    # 5. Prepare latent variables
+    # 5. Prepare initial latents
     num_channels_latents = self.transformer.config.in_channels
-    print(f"num_channels_latents: {num_channels_latents}")
-    if latents is not None:
-        print(
-            f"provided_latents: {latents.shape}, mean: {latents.mean().item():.6f}, std: {latents.std().item():.6f}"
-        )
-
-    # Respect caller-provided latents. Only generate latents when none are passed.
     if latents is None:
         if use_camera_trajectory:
-            # Use camera-aware latents preparation (requires raw prompt text, not just embeddings)
             if prompt is None:
                 raise ValueError(
-                    "`use_camera_trajectory=True` requires `prompt` to be provided when `latents` is None."
+                    "`use_camera_trajectory=True` requires `prompt` when `latents` is None."
                 )
             from flow_grpo.diffusers_patch.camera_trajectory_utils import prepare_latents_with_camera
 
@@ -431,7 +447,6 @@ def wan_pipeline_with_logprob(
                 frames_per_trajectory=num_frames,
             )
         else:
-            # Use default random latents
             latents = self.prepare_latents(
                 batch_size * num_videos_per_prompt,
                 num_channels_latents,
@@ -446,82 +461,60 @@ def wan_pipeline_with_logprob(
     else:
         latents = latents.to(device=device, dtype=torch.float32)
 
-    # Align latent temporal length to the VAE temporal compression convention.
-    # This prevents silent off-by-one issues that typically show up as corruption in the last few frames.
     expected_latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
     if latents.ndim != 5:
-        raise ValueError(f"`latents` must have shape [B, C, T, H, W], got {latents.shape}.")
+        raise ValueError(f"`latents` must have shape [B, C, T, H, W], got {tuple(latents.shape)}.")
     if latents.shape[2] != expected_latent_frames:
         src_t = latents.shape[2]
         dst_t = expected_latent_frames
-        print(
-            f"Warning: `latents` has T={src_t} but expected T={dst_t} for num_frames={num_frames} "
-            f"(vae_scale_factor_temporal={self.vae_scale_factor_temporal}). Resizing in time."
-        )
-        if src_t > 1 and dst_t > 1:
-            step = (src_t - 1) / (dst_t - 1)
-        else:
-            step = 0.0
-        indices = [round(i * step) for i in range(dst_t)]
+        step = (src_t - 1) / (dst_t - 1) if (src_t > 1 and dst_t > 1) else 0.0
+        indices = [min(src_t - 1, max(0, round(k * step))) for k in range(dst_t)]
         idx = torch.as_tensor(indices, device=latents.device, dtype=torch.long)
         latents = latents.index_select(2, idx)
-        if latents.shape[2] < dst_t:
-            pad = latents[:, :, -1:, :, :].repeat(1, 1, dst_t - latents.shape[2], 1, 1)
-            latents = torch.cat([latents, pad], dim=2)
 
-    print(f"final_latents: {latents.shape}, mean: {latents.mean().item():.6f}, std: {latents.std().item():.6f}")
-
-    all_latents = [latents]
+    all_latents = [latents.clone()]
     all_log_probs = []
     all_kl = []
 
-    # Visualization setup - save prepared latents
-    if save_latents_vis:
-        if vis_output_dir is None:
-            vis_output_dir = "pipeline_visualization"
-        os.makedirs(vis_output_dir, exist_ok=True)
-
-        if not VISUALIZATION_AVAILABLE:
-            print("Warning: Visualization not available. Install opencv-python or imageio.")
-            save_latents_vis = False
-        else:
-            # Set default upsample size if not provided
-            if vis_upsample_size is None:
-                vis_upsample_size = (height, width)
-
-            # Save prepared latents
-            print(f"Saving prepared latents visualization to: {vis_output_dir}/")
-            _save_latents_vis(
-                latents=latents,
-                output_dir=vis_output_dir,
-                step=0,
-                name="prepared_latents",
-                max_frames=vis_max_frames,
-                fps=vis_fps,
-                upsample_size=vis_upsample_size,
-                upsample_interp=vis_upsample_interp,
-                scale=vis_noise_scale,
-                normalize=vis_normalize,
-                save_delta=vis_save_delta,
-            )
+    if save_latents_vis and VISUALIZATION_AVAILABLE:
+        vis_dir = vis_output_dir or "pipeline_visualization"
+        os.makedirs(vis_dir, exist_ok=True)
+        _save_latents_vis(
+            latents=latents,
+            output_dir=vis_dir,
+            step=0,
+            name="prepared_latents",
+            max_frames=vis_max_frames,
+            fps=vis_fps,
+            upsample_size=vis_upsample_size or (height, width),
+            upsample_interp=vis_upsample_interp,
+            scale=vis_noise_scale,
+            normalize=vis_normalize,
+            save_delta=vis_save_delta,
+        )
 
     mask = torch.ones(latents.shape, dtype=torch.float32, device=device)
 
     # 6. Denoising loop
-    num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
+    scheduler_order = getattr(self.scheduler, "order", 1)
+    num_warmup_steps = max(len(timesteps) - num_inference_steps * scheduler_order, 0)
     self._num_timesteps = len(timesteps)
 
-    if getattr(self.config, "boundary_ratio", None) is not None and guidance_scale_2 is None:
+    boundary_ratio = getattr(getattr(self, "config", None), "boundary_ratio", None)
+    if boundary_ratio is not None and guidance_scale_2 is None:
         guidance_scale_2 = guidance_scale
+    boundary_timestep = (
+        boundary_ratio * self.scheduler.config.num_train_timesteps
+        if boundary_ratio is not None
+        else None
+    )
 
-    if getattr(self.config, "boundary_ratio", None) is not None:
-        boundary_timestep = self.config.boundary_ratio * self.scheduler.config.num_train_timesteps
-    else:
-        boundary_timestep = None
+    use_sde = (not is_deterministic) and (float(noise_level) > 0.0)
+    sde_step_set = set(int(idx) for idx in sde_step_indices) if sde_step_indices is not None else None
 
     with self.progress_bar(total=num_inference_steps) as progress_bar:
         for i, t in enumerate(timesteps):
-            if self.interrupt:
+            if getattr(self, "interrupt", False):
                 continue
 
             latents_ori = latents.clone()
@@ -539,126 +532,148 @@ def wan_pipeline_with_logprob(
 
             current_transformer_dtype = current_model.dtype
             latent_model_input = latents.to(current_transformer_dtype)
-            if getattr(self.config, "expand_timesteps", False):
+            if getattr(getattr(self, "config", None), "expand_timesteps", False):
                 temp_ts = (mask[0][0][:, ::2, ::2] * t).flatten()
                 timestep = temp_ts.unsqueeze(0).expand(latents.shape[0], -1)
             else:
                 timestep = t.expand(latents.shape[0])
 
-            with _cache_context_or_null(current_model, "cond"):
-                noise_pred = current_model(
-                    hidden_states=latent_model_input,
-                    timestep=timestep,
-                    encoder_hidden_states=prompt_embeds,
-                    attention_kwargs=attention_kwargs,
-                    return_dict=False,
-                )[0]
+            noise_pred = _predict_wan_velocity(
+                current_model=current_model,
+                latent_model_input=latent_model_input,
+                timestep=timestep,
+                prompt_embeds=prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                do_cfg=self.do_classifier_free_guidance,
+                guidance_scale=current_guidance_scale,
+                attention_kwargs=attention_kwargs,
+            )
 
-            if self.do_classifier_free_guidance:
-                with _cache_context_or_null(current_model, "uncond"):
-                    noise_uncond = current_model(
-                        hidden_states=latent_model_input,
-                        timestep=timestep,
-                        encoder_hidden_states=negative_prompt_embeds,
-                        attention_kwargs=attention_kwargs,
+            t_batch = t.expand(latents.shape[0])
+            step_uses_sde = use_sde and (sde_step_set is None or i in sde_step_set)
+            if step_uses_sde:
+                # True Flow-GRPO SDE transition: identical kernel to compute_log_prob().
+                latents, log_prob, prev_latents_mean, step_std = sde_step_with_logprob(
+                    self.scheduler,
+                    noise_pred.float(),
+                    t_batch,
+                    latents.float(),
+                    noise_level=noise_level,
+                    generator=generator,
+                    deterministic=False,
+                    return_pixel_log_prob=return_pixel_log_prob,
+                )
+            elif use_sde and sde_step_set is not None:
+                # MixGRPO hybrid ODE step outside the active SDE window:
+                # single-step Euler ODE preserves exact step consistency across SDE transitions.
+                latents, log_prob, prev_latents_mean, step_std = sde_step_with_logprob(
+                    self.scheduler,
+                    noise_pred.float(),
+                    t_batch,
+                    latents.float(),
+                    noise_level=0.0,
+                    deterministic=True,
+                    return_pixel_log_prob=return_pixel_log_prob,
+                )
+            else:
+                # Deterministic ODE evaluation path (preserves native UniPC quality when available).
+                if hasattr(self.scheduler, "step"):
+                    latents = self.scheduler.step(
+                        noise_pred.float(),
+                        t,
+                        latents.float(),
                         return_dict=False,
                     )[0]
-                noise_pred = noise_uncond + current_guidance_scale * (noise_pred - noise_uncond)
-
-            latents_next = self.scheduler.step(
-                noise_pred.float(),
-                t,
-                latents.float(),
-                return_dict=False,
-            )[0]
-            _, log_prob, prev_latents_mean, std_dev_t = sde_step_with_logprob(
-                self.scheduler,
-                noise_pred.float(),
-                t.unsqueeze(0),
-                latents.float(),
-                prev_sample=latents_next.float(),
-                determistic=determistic,
-                return_pixel_log_prob=return_pixel_log_prob
-            )
-            latents = latents_next
-            prev_latents = latents.clone()
-
-            # compute the previous noisy sample x_t -> x_t-1
-            # latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                _, log_prob, prev_latents_mean, step_std = sde_step_with_logprob(
+                    self.scheduler,
+                    noise_pred.float(),
+                    t_batch,
+                    latents_ori.float(),
+                    noise_level=0.0,
+                    prev_sample=latents.float(),
+                    deterministic=True,
+                    return_pixel_log_prob=return_pixel_log_prob,
+                )
 
             if callback_on_step_end is not None:
-                callback_kwargs = {}
-                for k in callback_on_step_end_tensor_inputs:
-                    callback_kwargs[k] = locals()[k]
+                local_vars = locals()
+                callback_kwargs = {k: local_vars[k] for k in callback_on_step_end_tensor_inputs}
                 callback_outputs = callback_on_step_end(self, i, t, callback_kwargs)
+                if callback_outputs is not None:
+                    latents = callback_outputs.pop("latents", latents)
+                    prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
+                    negative_prompt_embeds = callback_outputs.pop(
+                        "negative_prompt_embeds", negative_prompt_embeds
+                    )
+                    log_prob = _gaussian_log_prob(
+                        latents.float(), prev_latents_mean.float(), step_std.float()
+                    )
 
-                latents = callback_outputs.pop("latents", latents)
-                prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
-                negative_prompt_embeds = callback_outputs.pop("negative_prompt_embeds", negative_prompt_embeds)
-                prev_latents = latents.clone()
-                log_prob = _gaussian_log_prob(prev_latents.float(), prev_latents_mean.float(), std_dev_t.float())
-
-            all_latents.append(latents)
+            prev_latents = latents.clone()
+            all_latents.append(prev_latents)
             all_log_probs.append(log_prob)
 
-            # use kl_reward & is sampling process
-            if kl_reward>0 and not determistic:
-                latent_model_input = torch.cat([latents_ori] * 2) if self.do_classifier_free_guidance else latents_ori
-                latent_model_input = latent_model_input.to(current_transformer_dtype)
-                with current_model.disable_adapter():
-                    noise_pred = current_model(
-                        hidden_states=latent_model_input,
-                        timestep=timestep,
-                        encoder_hidden_states=prompt_embeds,
-                        attention_kwargs=attention_kwargs,
-                        return_dict=False,
-                    )[0]
-                # perform guidance
-                if self.do_classifier_free_guidance:
-                    noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
-                    noise_pred = noise_pred_uncond + current_guidance_scale * (noise_pred_text - noise_pred_uncond)
-
-                _, ref_log_prob, ref_prev_latents_mean, ref_std_dev_t = sde_step_with_logprob(
-                    self.scheduler, 
-                    noise_pred.float(), 
-                    t.unsqueeze(0), 
-                    latents_ori.float(),
-                    prev_sample=prev_latents.float(),
-                    determistic=determistic,
+            # Optional per-step reference KL reward (fixed CFG batching & tensor comparison).
+            if kl_reward > 0 and step_uses_sde:
+                ref_input = latents_ori.to(current_transformer_dtype)
+                disable_ctx = (
+                    current_model.disable_adapter()
+                    if hasattr(current_model, "disable_adapter")
+                    else contextlib.nullcontext()
                 )
-                assert std_dev_t == ref_std_dev_t
-                kl = (prev_latents_mean - ref_prev_latents_mean)**2 / (2 * std_dev_t**2)
+                with disable_ctx:
+                    ref_noise_pred = _predict_wan_velocity(
+                        current_model=current_model,
+                        latent_model_input=ref_input,
+                        timestep=timestep,
+                        prompt_embeds=prompt_embeds,
+                        negative_prompt_embeds=negative_prompt_embeds,
+                        do_cfg=self.do_classifier_free_guidance,
+                        guidance_scale=current_guidance_scale,
+                        attention_kwargs=attention_kwargs,
+                    )
+
+                _, _, ref_prev_latents_mean, ref_step_std = sde_step_with_logprob(
+                    self.scheduler,
+                    ref_noise_pred.float(),
+                    t_batch,
+                    latents_ori.float(),
+                    noise_level=noise_level,
+                    prev_sample=prev_latents.float(),
+                    deterministic=False,
+                )
+                if not torch.allclose(step_std, ref_step_std, atol=1e-6, rtol=1e-5):
+                    raise AssertionError("Policy and reference SDE standard deviations diverged.")
+                safe_std = step_std.clamp_min(1e-8)
+                kl = ((prev_latents_mean - ref_prev_latents_mean) ** 2) / (2.0 * (safe_std**2))
                 kl = kl.mean(dim=tuple(range(1, kl.ndim)))
                 all_kl.append(kl)
             else:
-                # no kl reward, we do not need to compute, just put a pre-position value, kl will be 0
-                all_kl.append(torch.zeros(len(latents), device=latents.device))
+                all_kl.append(torch.zeros(latents.shape[0], device=latents.device, dtype=torch.float32))
 
-            # call the callback, if provided
-            if i == len(timesteps) - 1 or ((i + 1) > num_warmup_steps and (i + 1) % self.scheduler.order == 0):
+            if i == len(timesteps) - 1 or (
+                (i + 1) > num_warmup_steps and (i + 1) % scheduler_order == 0
+            ):
                 progress_bar.update()
-
-            # if XLA_AVAILABLE:
-            #     xm.mark_step()
 
     self._current_timestep = None
 
-    if not output_type == "latent":
-        latents = latents.to(self.vae.dtype)
+    if output_type != "latent":
+        decode_latents = latents.to(self.vae.dtype)
         latents_mean = (
             torch.tensor(self.vae.config.latents_mean)
             .view(1, self.vae.config.z_dim, 1, 1, 1)
-            .to(latents.device, latents.dtype)
+            .to(decode_latents.device, decode_latents.dtype)
         )
-        latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
-            latents.device, latents.dtype
-        )
-        latents = latents / latents_std + latents_mean
-        video = self.vae.decode(latents, return_dict=False)[0]
+        latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(
+            1, self.vae.config.z_dim, 1, 1, 1
+        ).to(decode_latents.device, decode_latents.dtype)
+        decode_latents = decode_latents / latents_std + latents_mean
+        video = self.vae.decode(decode_latents, return_dict=False)[0]
         video = self.video_processor.postprocess_video(video, output_type=output_type)
     else:
         video = latents
-    
+
     self.maybe_free_model_hooks()
 
     if not return_dict:

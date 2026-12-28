@@ -1,78 +1,93 @@
+"""Per-prompt reward statistics and group-relative advantage computation."""
+
+from typing import Sequence, Tuple
+
 import numpy as np
-from collections import deque
-import torch
+
 
 class PerPromptStatTracker:
-    def __init__(self, global_std=False):
-        self.global_std = global_std
-        self.stats = {}
-        self.history_prompts = set()
+    """Tracks per-prompt rewards within an epoch and computes group-normalized advantages."""
 
-    def update(self, prompts, rewards, type='grpo'):
-        prompts = np.array(prompts)
-        rewards = np.array(rewards, dtype=np.float64)
-        unique = np.unique(prompts)
-        advantages = np.empty_like(rewards)*0.0
-        for prompt in unique:
-            prompt_rewards = rewards[prompts == prompt]
+    def __init__(self, global_std: bool = False):
+        self.global_std = bool(global_std)
+        self.stats: dict[str, list[float]] = {}
+        self.history_prompts: set[str] = set()
+
+    def update(
+        self,
+        prompts: Sequence[str],
+        rewards: Sequence[float],
+        type: str = "grpo",
+    ) -> np.ndarray:
+        prompts_list = [str(p) for p in prompts]
+        rewards_arr = np.asarray(rewards, dtype=np.float64)
+        if len(prompts_list) != len(rewards_arr):
+            raise ValueError(
+                f"prompts ({len(prompts_list)}) and rewards ({len(rewards_arr)}) must have equal length."
+            )
+        if len(prompts_list) == 0:
+            return np.empty(0, dtype=np.float64)
+
+        prompts_arr = np.asarray(prompts_list, dtype=object)
+        unique_prompts = list(dict.fromkeys(prompts_list))
+        advantages = np.zeros_like(rewards_arr, dtype=np.float64)
+
+        for prompt in unique_prompts:
+            mask = prompts_arr == prompt
+            prompt_rewards = rewards_arr[mask]
             if prompt not in self.stats:
                 self.stats[prompt] = []
-            self.stats[prompt].extend(prompt_rewards)
-            self.history_prompts.add(hash(prompt))  # Add hash of prompt to history_prompts
-        for prompt in unique:
-            self.stats[prompt] = np.stack(self.stats[prompt])
-            prompt_rewards = rewards[prompts == prompt]  # Fix: Recalculate prompt_rewards for each prompt
-            mean = np.mean(self.stats[prompt], axis=0, keepdims=True)
-            if self.global_std:
-                std = np.std(rewards, axis=0, keepdims=True) + 1e-4  # Use global std of all rewards
+            # Keep stats as plain lists so repeated update() calls never fail.
+            self.stats[prompt].extend(prompt_rewards.tolist())
+            self.history_prompts.add(prompt)
+
+        global_std_val = (
+            float(np.std(rewards_arr)) + 1e-4 if self.global_std else None
+        )
+
+        for prompt in unique_prompts:
+            mask = prompts_arr == prompt
+            prompt_rewards = rewards_arr[mask]
+            history_arr = np.asarray(self.stats[prompt], dtype=np.float64)
+            mean = float(np.mean(history_arr))
+            std = (
+                global_std_val
+                if self.global_std
+                else float(np.std(history_arr)) + 1e-4
+            )
+
+            if type == "grpo":
+                advantages[mask] = (prompt_rewards - mean) / std
+            elif type == "rwr":
+                advantages[mask] = prompt_rewards
+            elif type == "sft":
+                max_reward = np.max(prompt_rewards)
+                advantages[mask] = (prompt_rewards == max_reward).astype(np.float64)
+            elif type == "dpo":
+                result = np.zeros_like(prompt_rewards, dtype=np.float64)
+                if len(prompt_rewards) >= 2:
+                    max_idx = int(np.argmax(prompt_rewards))
+                    min_idx = int(np.argmin(prompt_rewards))
+                    if max_idx == min_idx:
+                        min_idx = 0
+                        max_idx = 1
+                    result[max_idx] = 1.0
+                    result[min_idx] = -1.0
+                advantages[mask] = result
             else:
-                std = np.std(self.stats[prompt], axis=0, keepdims=True) + 1e-4
-            if type=='grpo':
-                advantages[prompts == prompt] = (prompt_rewards - mean) / std
-            elif type=='rwr':
-                # advantages[prompts == prompt] = (prompt_rewards - mean) / std
-                advantages[prompts == prompt] = prompt_rewards
-                # advantages[prompts == prompt] = torch.softmax(torch.tensor(prompt_rewards), dim=0).numpy()
-            elif type=='sft':
-                advantages[prompts == prompt] = (torch.tensor(prompt_rewards) == torch.max(torch.tensor(prompt_rewards))).float().numpy()
-            elif type=='dpo':
-                # Get the advantages of the current prompt
-                prompt_advantages = torch.tensor(prompt_rewards)
-                # Find the indices of the maximum and minimum values
-                max_idx = torch.argmax(prompt_advantages)
-                min_idx = torch.argmin(prompt_advantages)
-                # If all rewards in a group are the same
-                if max_idx == min_idx:
-                    min_idx = 0
-                    max_idx = 1
-                result = torch.zeros_like(prompt_advantages).float()
-                # Set the maximum index to 1, minimum index to -1
-                result[max_idx] = 1.0
-                result[min_idx] = -1.0
-                advantages[prompts == prompt] = result.numpy()
-                # print("reward difference one group", prompt_advantages[max_idx]-prompt_advantages[min_idx])
-            
+                raise ValueError(
+                    f"Unsupported advantage type {type!r}. Expected one of 'grpo', 'rwr', 'sft', 'dpo'."
+                )
+
         return advantages
 
-    def get_stats(self):
-        avg_group_size = sum(len(v) for v in self.stats.values()) / len(self.stats) if self.stats else 0
-        history_prompts = len(self.history_prompts)
-        return avg_group_size, history_prompts
-    
-    def clear(self):
+    def get_stats(self) -> Tuple[float, int]:
+        avg_group_size = (
+            sum(len(v) for v in self.stats.values()) / len(self.stats)
+            if self.stats
+            else 0.0
+        )
+        return avg_group_size, len(self.history_prompts)
+
+    def clear(self) -> None:
         self.stats = {}
-
-def main():
-    tracker = PerPromptStatTracker()
-    prompts = ['a', 'b', 'a', 'c', 'b', 'a']
-    rewards = [1, 2, 3, 4, 5, 6]
-    advantages = tracker.update(prompts, rewards)
-    print("Advantages:", advantages)
-    avg_group_size, history_prompts = tracker.get_stats()
-    print("Average Group Size:", avg_group_size)
-    print("History Prompts:", history_prompts)
-    tracker.clear()
-    print("Stats after clear:", tracker.stats)
-
-if __name__ == "__main__":
-    main()

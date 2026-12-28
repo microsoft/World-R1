@@ -1,75 +1,30 @@
 #!/usr/bin/env python3
-"""Multi-GPU backend for the 3D reward."""
+"""Multi-GPU backend for the World-R1 3D reward."""
 
-import torch
-import numpy as np
-from PIL import Image
+from __future__ import annotations
+
+import base64
+import datetime
+import inspect
+import json
+import os
+import re
+import traceback
 from io import BytesIO
 from multiprocessing import Process, Queue
-import os
-import json
-import datetime
+from queue import Empty
+from threading import Event, Lock, Thread
+from typing import Any, List, Optional, Sequence
+
+import numpy as np
+import torch
+from PIL import Image
 
 from reward_server.reward_3d_backend import DEFAULT_RECONSTRUCTION_MODEL, Reward3DBackend
 
+DEFAULT_QWEN_VL_MODEL = "Qwen/Qwen3-VL-4B-Instruct"
 
-def reward_3d_worker_process(gpu_id, model_name, scorer_type, task_queue, result_queue):
-    """
-    Worker process that runs the 3D reward stack on a specific GPU.
-
-    Args:
-        gpu_id: CUDA device ID
-        model_name: Reconstruction model name
-        scorer_type: Type of scorer ('qwen' or 'openai')
-        task_queue: Queue to receive tasks (batch_idx, video_frames, prompt, save_dir)
-        result_queue: Queue to send results including per-video artifact paths
-    """
-    try:
-        # CRITICAL: Set CUDA device BEFORE any CUDA operations
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
-
-        # Re-import torch after setting CUDA_VISIBLE_DEVICES
-        import torch as torch_local
-        device = torch_local.device("cuda:0")  # Maps to the physical GPU
-
-        print(f"[Process {os.getpid()}] Initializing 3D reward backend on physical GPU {gpu_id}")
-        reward_3d_backend = Reward3DBackend(device=device, model_name=model_name)
-
-        # Initialize Qwen3-VL scorer
-        # IMPORTANT: In multiprocessing with CUDA_VISIBLE_DEVICES, we need to use explicit device
-        # instead of device_map="auto" to avoid device mismatch issues
-        print(f"[Process {os.getpid()}] Initializing Qwen3-VL scorer on GPU {gpu_id}")
-
-        # Create a custom QwenVLScorer that doesn't use device_map="auto"
-        from transformers import Qwen3VLForConditionalGeneration, AutoProcessor
-        from qwen_vl_utils import process_vision_info
-        import re
-
-        class LocalQwenVLScorer:
-            """Local QwenVL scorer without device_map for multiprocessing"""
-            def __init__(self, device, dtype):
-                self.device = device
-                self.dtype = dtype
-
-                # Load model on specific device (NOT device_map="auto")
-                self.model = Qwen3VLForConditionalGeneration.from_pretrained(
-                    "Qwen/Qwen3-VL-4B-Instruct",
-                    torch_dtype=dtype,
-                ).to(device)
-                self.model.requires_grad_(False)
-                self.model.eval()
-
-                if hasattr(self.model.config, 'use_cache'):
-                    self.model.config.use_cache = False
-
-                self.processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-4B-Instruct")
-
-                # Temperature for logit-based scoring
-                self.temperature = 1.0
-
-                # Video evaluation prompt (from qwenvl3.py) - for GS video
-                # Modified to only output a single digit for logit-based scoring
-                self.video_task_template = '''You are given a text prompt: "{prompt}"
+VIDEO_TASK_TEMPLATE = """You are given a text prompt: "{prompt}"
 According the generated video sequence and the prompt, evaluate the video quality.
 
 1. Analyze the video content and progression across all frames.
@@ -88,11 +43,9 @@ Provide a score from 0 to 9:
 - 1-2: No alignment or very low quality
 - 0: The camera is static, no movement.
 
-Output only a single digit (0-9):'''
+Output only a single digit (0-9):"""
 
-                # Image evaluation prompt (from pointvlm_v3.py) - for meta view (GS render)
-                # Modified to only output a single digit for logit-based scoring
-                self.image_task_template = '''You are a professional 3D vision expert. I used a text prompt to generate a video and reconstructed a corresponding 3D Pointmap from the video.
+IMAGE_TASK_TEMPLATE = """You are a professional 3D vision expert. I used a text prompt to generate a video and reconstructed a corresponding 3D Pointmap from the video.
 Original Prompt:
 {text_prompt}
 
@@ -105,287 +58,357 @@ Please provide a score from 0 to 9 based on these criteria:
 - 2-3: Poor - A chaotic jumble of points or a simple 2D projection. Static camera (no motion) or completely unstable.
 - 0-1: Very Poor - Empty or just random noise. Unusable.
 
-Output only a single digit (0-9):'''
+Output only a single digit (0-9):"""
 
-            def __call__(self, prompts, videos):
-                """Score videos with prompts"""
-                import base64
-                from io import BytesIO
-                import torchvision.transforms.functional as F_vision
 
-                def pil_image_to_base64(image):
-                    buffered = BytesIO()
-                    image.save(buffered, format="PNG")
-                    encoded_image_text = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                    return f"data:image;base64,{encoded_image_text}"
+def _lpips_inputs(rendered: torch.Tensor, reference: torch.Tensor):
+    if rendered.ndim != 4 or reference.ndim != 4:
+        raise ValueError("LPIPS expects TCHW tensors")
+    if len(rendered) != len(reference) or not len(rendered):
+        raise ValueError("LPIPS requires one rendered view per input frame")
+    reference = reference.float()
+    if reference.shape[-2:] != rendered.shape[-2:]:
+        reference = torch.nn.functional.interpolate(
+            reference, size=rendered.shape[-2:], mode="bilinear", align_corners=False
+        )
+    return rendered.float() * 2 - 1, reference * 2 - 1
 
-                all_rewards = []
 
-                for prompt, video in zip(prompts, videos):
-                    try:
-                        # Convert tensor to PIL frames
-                        if isinstance(video, torch_local.Tensor):
-                            # IMPORTANT: Move to CPU first
-                            video = video.cpu()
-                            if video.dtype.is_floating_point:
-                                video = (video.clamp(0, 1) * 255.0).to(torch_local.uint8)
-                            pil_frames = [F_vision.to_pil_image(video[i]) for i in range(video.shape[0])]
-                        else:
-                            pil_frames = video
+def _pil_image_to_base64(image: Image.Image) -> str:
+    buffered = BytesIO()
+    image.save(buffered, format="PNG")
+    encoded = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    return f"data:image;base64,{encoded}"
 
-                        # Sample frames
-                        # num_frames = len(pil_frames)
-                        # target_frames = max(1, round(num_frames / 4))
-                        # if num_frames > target_frames:
-                        #     indices = list(range(0, num_frames, num_frames // target_frames))[:target_frames]
-                        #     pil_frames = [pil_frames[i] for i in indices]
 
-                        # Choose template and message type based on input
-                        if len(pil_frames) == 1:
-                            # Single image (meta_view): use image prompt from pointvlm_v3.py
-                            task = self.image_task_template.format(text_prompt=prompt)
-                            image_base64 = pil_image_to_base64(pil_frames[0])
-                            message = {
-                                "role": "user",
-                                "content": [
-                                    {"type": "image", "image": image_base64},
-                                    {"type": "text", "text": task},
-                                ],
-                            }
-                        else:
-                            # Multiple frames (gs_video): use video prompt from qwenvl3.py
-                            task = self.video_task_template.format(prompt=prompt)
-                            video_base64 = [pil_image_to_base64(frame) for frame in pil_frames]
-                            message = {
-                                "role": "user",
-                                "content": [
-                                    {"type": "video", "video": video_base64},
-                                    {"type": "text", "text": task},
-                                ],
-                            }
+def _resolve_digit_token_ids(processor: Any) -> List[int]:
+    """Dynamically resolve token IDs for digits '0'..'9' instead of hardcoding 15..24."""
+    tokenizer = getattr(processor, "tokenizer", processor)
+    if tokenizer is not None and hasattr(tokenizer, "encode"):
+        ids: List[int] = []
+        for digit in range(10):
+            encoded = tokenizer.encode(str(digit), add_special_tokens=False)
+            if encoded:
+                ids.append(int(encoded[-1]))
+        if len(ids) == 10:
+            return ids
+    return list(range(15, 25))
 
-                        # Process
-                        text = self.processor.apply_chat_template([message], tokenize=False, add_generation_prompt=True)
-                        image_inputs, video_inputs = process_vision_info([[message]])
-                        batch_data = self.processor(
-                            text=[text],
-                            images=image_inputs,
-                            videos=video_inputs,
-                            padding=True,
-                            return_tensors="pt",
-                        )
 
-                        # Move inputs to device
-                        input_ids = batch_data['input_ids'].to(self.device)
-                        attention_mask = batch_data['attention_mask'].to(self.device)
-                        pixel_values = batch_data.get('pixel_values')
-                        if pixel_values is not None:
-                            pixel_values = pixel_values.to(self.device)
-                        pixel_values_videos = batch_data.get('pixel_values_videos')
-                        if pixel_values_videos is not None:
-                            pixel_values_videos = pixel_values_videos.to(self.device)
-                        image_grid_thw = batch_data.get('image_grid_thw')
-                        if image_grid_thw is not None:
-                            image_grid_thw = image_grid_thw.to(self.device)
-                        video_grid_thw = batch_data.get('video_grid_thw')
-                        if video_grid_thw is not None:
-                            video_grid_thw = video_grid_thw.to(self.device)
+def _prepare_model_inputs(batch_data: Any, device: torch.device) -> dict[str, Any]:
+    """Forward ALL processor tensor outputs (including Transformers 5.x `mm_token_type_ids`)."""
+    items = batch_data.items() if hasattr(batch_data, "items") else dict(batch_data).items()
+    model_inputs: dict[str, Any] = {}
+    for key, value in items:
+        if value is None:
+            continue
+        if torch.is_tensor(value):
+            model_inputs[key] = value.to(device)
+        else:
+            model_inputs[key] = value
+    return model_inputs
 
-                        # Forward pass to get logits (not generation)
-                        cache_position = torch_local.arange(0, input_ids.shape[1], device=self.device)
 
-                        with torch_local.no_grad():
-                            outputs = self.model(
-                                input_ids=input_ids,
-                                attention_mask=attention_mask,
-                                position_ids=None,
-                                past_key_values=None,
-                                inputs_embeds=None,
-                                labels=None,
-                                use_cache=False,
-                                output_attentions=False,
-                                output_hidden_states=False,
-                                return_dict=True,
-                                pixel_values=pixel_values,
-                                pixel_values_videos=pixel_values_videos,
-                                image_grid_thw=image_grid_thw,
-                                video_grid_thw=video_grid_thw,
-                                rope_deltas=None,
-                                cache_position=cache_position,
-                                second_per_grid_ts=None
-                            )
+class LocalQwenVLScorer:
+    """Local Qwen3-VL logit-based scorer compatible with Transformers 4.x and 5.x.
 
-                        logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
+    Fixes:
+    - Forwards all processor tensors (including `mm_token_type_ids` required by Transformers 5.x).
+    - Resolves digit token IDs dynamically from the tokenizer.
+    - Disables `model.generate(...)` debug pass by default (5-10x faster); set
+      `REWARD_3D_DEBUG_GENERATE=1` to re-enable.
+    - Supports `QWEN_VL_MODEL_PATH` env override and `use_kernels=False` when available.
+    """
 
-                        # Get logits at the last valid token position
-                        last_valid_indices = (attention_mask != 0).cumsum(dim=1).argmax(dim=1)
-                        last_token_logits = logits[torch_local.arange(logits.size(0)), last_valid_indices, :]
+    def __init__(
+        self,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+        model_path: Optional[str] = None,
+        model: Optional[Any] = None,
+        processor: Optional[Any] = None,
+        vision_processor: Optional[Any] = None,
+        debug_generate: Optional[bool] = None,
+        temperature: float = 1.0,
+    ):
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.temperature = float(temperature)
+        self.video_task_template = VIDEO_TASK_TEMPLATE
+        self.image_task_template = IMAGE_TASK_TEMPLATE
 
-                        # Extract logits for tokens 15-24 (corresponding to digits 0-9)
-                        # Token IDs: 15='0', 16='1', ..., 24='9'
-                        digit_logits = last_token_logits[:, 15:25]  # (batch_size, 10)
+        if debug_generate is None:
+            self.debug_generate = (
+                os.environ.get("REWARD_3D_DEBUG_GENERATE", "0").strip().lower()
+                in {"1", "true", "yes"}
+            )
+        else:
+            self.debug_generate = bool(debug_generate)
 
-                        # Compute score as weighted average using softmax
-                        scores_range = torch_local.arange(0, 10, device=self.device).float()  # [0, 1, 2, ..., 9]
-                        probs = (digit_logits / self.temperature).softmax(dim=-1)
-                        raw_score = (probs * scores_range).sum(dim=-1).item()
+        resolved_model_path = (
+            model_path
+            or os.environ.get("QWEN_VL_MODEL_PATH")
+            or DEFAULT_QWEN_VL_MODEL
+        )
 
-                        # Normalize to 0-1 range (0-9 scale -> 0-1)
-                        score = raw_score / 9.0
+        if model is None or processor is None:
+            import transformers
+            from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
-                        print(f"[Process {os.getpid()}] Logit-based score: {raw_score:.2f}/9 = {score:.4f}")
-                        print(f"[Process {os.getpid()}] Digit probabilities: {probs[0]}")
+            load_kwargs: dict[str, Any] = {}
+            sig = inspect.signature(Qwen3VLForConditionalGeneration.from_pretrained)
+            tf_major = int(str(getattr(transformers, "__version__", "4")).split(".")[0])
+            if tf_major >= 5 or "dtype" in sig.parameters:
+                load_kwargs["dtype"] = dtype
+            else:
+                load_kwargs["torch_dtype"] = dtype
+            if (
+                hasattr(Qwen3VLForConditionalGeneration, "set_use_kernels")
+                or "use_kernels" in sig.parameters
+            ):
+                load_kwargs["use_kernels"] = False
 
-                        # Debug: Also generate text to see what the model would output
-                        try:
-                            generated_ids = self.model.generate(
-                                input_ids=input_ids,
-                                attention_mask=attention_mask,
-                                pixel_values=pixel_values,
-                                pixel_values_videos=pixel_values_videos,
-                                image_grid_thw=image_grid_thw,
-                                video_grid_thw=video_grid_thw,
-                                max_new_tokens=128,
-                                do_sample=False,
-                            )
-                            # Decode only the newly generated tokens
-                            generated_text = self.processor.batch_decode(
-                                generated_ids[:, input_ids.shape[1]:],
-                                skip_special_tokens=True,
-                                clean_up_tokenization_spaces=False
-                            )[0]
-                            print(f"[Process {os.getpid()}] Generated text (debug): {generated_text.strip()}")
-                        except Exception as gen_e:
-                            print(f"[Process {os.getpid()}] Debug generation failed: {gen_e}")
+            if model is None:
+                model = Qwen3VLForConditionalGeneration.from_pretrained(
+                    resolved_model_path,
+                    **load_kwargs,
+                ).to(self.device)
+                model.requires_grad_(False)
+                model.eval()
+                if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+                    model.config.use_cache = False
+            if processor is None:
+                processor = AutoProcessor.from_pretrained(resolved_model_path)
 
-                        all_rewards.append(score)
+        self.model = model
+        self.processor = processor
+        self._vision_processor = vision_processor
+        self.digit_token_ids = _resolve_digit_token_ids(self.processor)
 
-                        # Clear memory
-                        del batch_data, input_ids, attention_mask, outputs, logits
-                        if pixel_values is not None:
-                            del pixel_values
-                        if pixel_values_videos is not None:
-                            del pixel_values_videos
-                        torch_local.cuda.empty_cache()
+    def _extract_vision_info(self, messages: list):
+        if self._vision_processor is not None:
+            return self._vision_processor(messages)
+        from qwen_vl_utils import process_vision_info
 
-                    except Exception as e:
-                        print(f"[Process {os.getpid()}] Error scoring video: {e}")
-                        import traceback
-                        traceback.print_exc()
-                        all_rewards.append(0.0)
-                        torch_local.cuda.empty_cache()
+        return process_vision_info(messages)
 
-                return all_rewards
+    def _to_pil_frames(self, video: Any) -> List[Image.Image]:
+        if isinstance(video, torch.Tensor):
+            video_cpu = video.detach().cpu()
+            if video_cpu.dtype.is_floating_point:
+                video_cpu = (video_cpu.clamp(0.0, 1.0) * 255.0).to(torch.uint8)
+            frames: List[Image.Image] = []
+            for idx in range(video_cpu.shape[0]):
+                frame = video_cpu[idx]
+                if frame.ndim == 3 and frame.shape[0] in (1, 3, 4):
+                    frame = frame.permute(1, 2, 0)
+                frames.append(Image.fromarray(frame.numpy()).convert("RGB"))
+            return frames
+        return list(video)
 
-        # Create OpenAI scorer (doesn't need GPU)
-        class OpenAIScorer:
-            def __init__(self):
-                from flow_grpo.azure_openai_vision import AzureOpenAIVision
+    def __call__(self, prompts: Sequence[str], videos: Sequence[Any]) -> List[float]:
+        all_rewards: List[float] = []
+        digit_ids_tensor = torch.as_tensor(
+            self.digit_token_ids, device=self.device, dtype=torch.long
+        )
+        scores_range = torch.arange(0, 10, device=self.device, dtype=torch.float32)
 
-                API_KEY = os.environ.get("AZURE_OPENAI_API_KEY", "")
-                ENDPOINT = os.environ.get(
-                    "AZURE_OPENAI_ENDPOINT",
-                    "",
+        for prompt, video in zip(prompts, videos):
+            batch_data = None
+            model_inputs = None
+            outputs = None
+            logits = None
+            try:
+                pil_frames = self._to_pil_frames(video)
+                if len(pil_frames) == 1:
+                    task = self.image_task_template.format(text_prompt=prompt)
+                    message = {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": _pil_image_to_base64(pil_frames[0])},
+                            {"type": "text", "text": task},
+                        ],
+                    }
+                else:
+                    task = self.video_task_template.format(prompt=prompt)
+                    message = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video",
+                                "video": [_pil_image_to_base64(frame) for frame in pil_frames],
+                            },
+                            {"type": "text", "text": task},
+                        ],
+                    }
+
+                text = self.processor.apply_chat_template(
+                    [message], tokenize=False, add_generation_prompt=True
+                )
+                image_inputs, video_inputs = self._extract_vision_info([[message]])
+                batch_data = self.processor(
+                    text=[text],
+                    images=image_inputs,
+                    videos=video_inputs,
+                    padding=True,
+                    return_tensors="pt",
                 )
 
-                self.vision_client = AzureOpenAIVision(API_KEY, ENDPOINT)
+                model_inputs = _prepare_model_inputs(batch_data, self.device)
+                input_ids = model_inputs["input_ids"]
+                attention_mask = model_inputs.get("attention_mask")
+                if attention_mask is None:
+                    attention_mask = torch.ones_like(input_ids)
+                    model_inputs["attention_mask"] = attention_mask
 
-                # Video evaluation prompt (adapted from pointvlm_v2.py) - for GS video
-                self.video_task_template = '''You are a professional 3D vision expert. I used a text prompt to generate a video and reconstructed a corresponding 3D Pointmap from the video.
+                with torch.no_grad():
+                    outputs = self.model(
+                        **model_inputs,
+                        use_cache=False,
+                        return_dict=True,
+                    )
+
+                logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+                last_valid_indices = (attention_mask != 0).long().cumsum(dim=1).argmax(dim=1)
+                batch_arange = torch.arange(logits.size(0), device=logits.device)
+                last_token_logits = logits[batch_arange, last_valid_indices, :]
+
+                digit_logits = last_token_logits.index_select(-1, digit_ids_tensor).float()
+                probs = (digit_logits / self.temperature).softmax(dim=-1)
+                raw_score = float((probs * scores_range).sum(dim=-1)[0].item())
+                score = float(np.clip(raw_score / 9.0, 0.0, 1.0))
+
+                if self.debug_generate and hasattr(self.model, "generate"):
+                    try:
+                        generated_ids = self.model.generate(
+                            **model_inputs,
+                            max_new_tokens=128,
+                            do_sample=False,
+                        )
+                        generated_text = self.processor.batch_decode(
+                            generated_ids[:, input_ids.shape[1] :],
+                            skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False,
+                        )[0]
+                        print(f"[Process {os.getpid()}] Generated text (debug): {generated_text.strip()}")
+                    except Exception as gen_exc:
+                        print(f"[Process {os.getpid()}] Debug generation failed: {gen_exc}")
+
+                all_rewards.append(score)
+            except Exception as exc:
+                print(f"[Process {os.getpid()}] Error scoring video with Qwen3-VL: {exc}")
+                traceback.print_exc()
+                all_rewards.append(0.0)
+            finally:
+                del batch_data, model_inputs, outputs, logits
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+        return all_rewards
+
+
+class OpenAIScorer:
+    """OpenAI / Azure OpenAI compatible vision scorer (no broken private imports)."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        model: Optional[str] = None,
+    ):
+        self.api_key = api_key or os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        self.endpoint = endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT") or os.environ.get(
+            "OPENAI_API_BASE", "https://api.openai.com/v1/chat/completions"
+        )
+        self.model = model or os.environ.get("OPENAI_VISION_MODEL", "gpt-4o")
+        self.video_task_template = """You are a professional 3D vision expert. I used a text prompt to generate a video and reconstructed a corresponding 3D Pointmap from the video.
 Original Prompt:
 {text_prompt}
 
-Your task is to judge the quality of the original video by analyzing the provided image of its resulting 3D pointmap. A good video (smooth, orbiting camera) creates a good pointmap. A bad video (static, jittery, or zooming) creates a bad pointmap.
-Please provide a score from 0 to 10 based on these criteria:
-
-- 9-10 (Excellent): A dense, clean, and complete 3D model. Perfect 360° orbital motion, high stability.
-- 7-8 (Good): A clear object with strong 3D structure. May have minor holes or noise. Good, smooth camera arc with strong parallax.
-- 4-6 (Mediocre): Object is recognizable, but the map is sparse, noisy, or "flat" (lacks 3D depth). Poor parallax (e.g., just a zoom or pan instead of an orbit), or the video was jittery, blurry, or had object/lighting inconsistencies.
-- 1-3 (Poor): A chaotic jumble of points or a simple 2D projection. Static camera (no motion) or completely unstable.
-- 0 (Total Failure): Empty or just random noise. Unusable.
-
+Please provide a score from 0 to 10 based on 3D completeness, parallax, and stability.
 Format your final answer as: <Score>X</Score>
-'''
+"""
+        self.image_task_template = self.video_task_template
 
-                # Image evaluation prompt (same as video for OpenAI)
-                self.image_task_template = self.video_task_template
+    def __call__(self, prompts: Sequence[str], videos: Sequence[Any]) -> List[float]:
+        import requests
 
-            def __call__(self, prompts, videos):
-                """Score videos/images with prompts using OpenAI API"""
-                import tempfile
-                import cv2 as cv2_local
+        if not self.api_key:
+            raise RuntimeError(
+                "OpenAIScorer requires AZURE_OPENAI_API_KEY or OPENAI_API_KEY to be set."
+            )
 
-                all_rewards = []
+        all_rewards: List[float] = []
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "api-key": self.api_key,
+        }
 
-                for prompt, video in zip(prompts, videos):
-                    try:
-                        # Convert tensor to image and save temporarily
-                        if isinstance(video, torch_local.Tensor):
-                            video = video.cpu()
-                            if video.dtype.is_floating_point:
-                                video = (video.clamp(0, 1) * 255.0).to(torch_local.uint8)
+        for prompt, video in zip(prompts, videos):
+            try:
+                if isinstance(video, torch.Tensor):
+                    video_cpu = video.detach().cpu()
+                    if video_cpu.dtype.is_floating_point:
+                        video_cpu = (video_cpu.clamp(0.0, 1.0) * 255.0).to(torch.uint8)
+                    frame = video_cpu[video_cpu.shape[0] // 2] if video_cpu.shape[0] > 1 else video_cpu[0]
+                    if frame.ndim == 3 and frame.shape[0] in (1, 3, 4):
+                        frame = frame.permute(1, 2, 0)
+                    pil_img = Image.fromarray(frame.numpy()).convert("RGB")
+                elif isinstance(video, str):
+                    pil_img = Image.open(video).convert("RGB")
+                else:
+                    pil_img = video[len(video) // 2].convert("RGB")
 
-                            # For multi-frame video, use middle frame
-                            if video.shape[0] > 1:
-                                mid_idx = video.shape[0] // 2
-                                frame = video[mid_idx]
-                            else:
-                                frame = video[0]
+                image_url = _pil_image_to_base64(pil_img)
+                question = self.video_task_template.format(text_prompt=prompt)
+                payload = {
+                    "model": self.model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": question},
+                                {"type": "image_url", "image_url": {"url": image_url}},
+                            ],
+                        }
+                    ],
+                    "max_tokens": 64,
+                }
+                resp = requests.post(self.endpoint, headers=headers, json=payload, timeout=120)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                match = re.search(r"<Score>(\d+(?:\.\d+)?)</Score>", content)
+                score = float(np.clip(float(match.group(1)) / 10.0, 0.0, 1.0)) if match else 0.0
+                all_rewards.append(score)
+            except Exception as exc:
+                print(f"[Process {os.getpid()}] Error scoring with OpenAIScorer: {exc}")
+                traceback.print_exc()
+                all_rewards.append(0.0)
 
-                            # Convert to numpy and save as temporary image
-                            frame_np = frame.permute(1, 2, 0).cpu().numpy()
-                            frame_bgr = cv2_local.cvtColor(frame_np, cv2_local.COLOR_RGB2BGR)
+        return all_rewards
 
-                            # Save to temporary file
-                            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp_file:
-                                tmp_path = tmp_file.name
-                                cv2_local.imwrite(tmp_path, frame_bgr)
-                        else:
-                            tmp_path = video  # Assume it's already a path
 
-                        # Choose prompt template
-                        question = self.video_task_template.format(text_prompt=prompt)
+def reward_3d_worker_process(gpu_id, model_name, scorer_type, task_queue, result_queue):
+    """Worker process running the 3D reward stack on a dedicated physical GPU."""
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
-                        # Query OpenAI API
-                        print(f"[Process {os.getpid()}] Querying OpenAI API...")
-                        response = self.vision_client.get_answer(tmp_path, question)
-                        print(f"[Process {os.getpid()}] OpenAI response: {response[:500]}")
+        import torch as torch_local
 
-                        # Extract score (0-10 scale)
-                        match = re.search(r'<Score>(\d+(?:\.\d+)?)</Score>', response)
-                        if match:
-                            raw_score = float(match.group(1))
-                            # OpenAI uses 0-10 scale, normalize to 0-1
-                            score = raw_score / 10.0
-                            print(f"[Process {os.getpid()}] Extracted score: {raw_score}/10 = {score}")
-                        else:
-                            print(f"[Process {os.getpid()}] Warning: No score found in OpenAI response, returning 0.0")
-                            score = 0.0
+        device = torch_local.device("cuda:0")
+        print(f"[Process {os.getpid()}] Initializing 3D reward backend on physical GPU {gpu_id}")
+        resolved_recon_model = os.environ.get("DA3_MODEL_PATH") or model_name
+        reward_3d_backend = Reward3DBackend(device=device, model_name=resolved_recon_model)
 
-                        all_rewards.append(score)
-
-                        # Clean up temporary file
-                        if isinstance(video, torch_local.Tensor):
-                            os.remove(tmp_path)
-
-                    except Exception as e:
-                        print(f"[Process {os.getpid()}] Error scoring with OpenAI: {e}")
-                        import traceback
-                        traceback.print_exc()
-                        all_rewards.append(0.0)
-
-                return all_rewards
-
-        # Initialize scorer based on type
-        if scorer_type == 'qwen':
+        if scorer_type == "qwen":
             gs_scorer = LocalQwenVLScorer(device=device, dtype=torch_local.bfloat16)
-            meta_scorer = gs_scorer  # Same scorer for both
+            meta_scorer = gs_scorer
             print(f"[Process {os.getpid()}] 3D reward backend + Qwen3-VL ready on GPU {gpu_id}")
-        elif scorer_type == 'openai':
-            # Hybrid mode: Qwen for video, OpenAI for image
+        elif scorer_type == "openai":
             gs_scorer = LocalQwenVLScorer(device=device, dtype=torch_local.bfloat16)
             meta_scorer = OpenAIScorer()
-            print(f"[Process {os.getpid()}] 3D reward backend + Qwen3-VL (video) + OpenAI Vision (image) ready on GPU {gpu_id}")
+            print(f"[Process {os.getpid()}] 3D reward backend + Qwen3-VL + OpenAI ready on GPU {gpu_id}")
         else:
             raise ValueError(f"Unknown scorer_type: {scorer_type}. Must be 'qwen' or 'openai'")
 
@@ -393,151 +416,110 @@ Format your final answer as: <Score>X</Score>
 
         def compute_lpips_gs_score(gs_video_tensor, input_video_tensor):
             nonlocal lpips_model
+            gs_norm, input_norm = _lpips_inputs(gs_video_tensor, input_video_tensor)
             if lpips_model is None:
-                try:
-                    import lpips as lpips_lib
-                except Exception as e:
-                    print(f"[Process {os.getpid()}] Failed to import lpips: {e}")
-                    return 0.0
+                import lpips as lpips_lib
+
                 lpips_model = lpips_lib.LPIPS(net="alex").to(device)
                 lpips_model.eval()
-
-            if gs_video_tensor.dim() != 4 or input_video_tensor.dim() != 4:
-                print(f"[Process {os.getpid()}] Invalid LPIPS tensor shapes: gs={gs_video_tensor.shape}, input={input_video_tensor.shape}")
-                return 0.0
-
-            num_frames = min(gs_video_tensor.shape[0], input_video_tensor.shape[0])
-            if num_frames <= 0:
-                print(f"[Process {os.getpid()}] Empty video for LPIPS scoring")
-                return 0.0
-
-            gs_clip = gs_video_tensor[:num_frames].float()
-            input_clip = input_video_tensor[:num_frames].float()
-
-            if input_clip.shape[-2:] != gs_clip.shape[-2:]:
-                input_clip = torch_local.nn.functional.interpolate(
-                    input_clip,
-                    size=gs_clip.shape[-2:],
-                    mode="bilinear",
-                    align_corners=False,
-                )
-
-            gs_norm = gs_clip * 2.0 - 1.0
-            input_norm = input_clip * 2.0 - 1.0
-
             with torch_local.no_grad():
                 lpips_values = lpips_model(gs_norm, input_norm)
+            lpips_mean = float(lpips_values.mean().item())
+            return float(np.clip(1.0 - lpips_mean, 0.0, 1.0))
 
-            lpips_mean = lpips_values.mean().item()
-            gs_score = float(np.clip(1.0 - lpips_mean, 0.0, 1.0))
-            print(f"[Process {os.getpid()}] LPIPS mean: {lpips_mean:.4f}, GS score: {gs_score:.4f}")
-            return gs_score
-
-        # Signal that initialization is complete
+        save_artifacts = os.environ.get("REWARD_3D_SAVE_ARTIFACTS", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+        }
         result_queue.put(("READY", gpu_id))
 
-        # Process tasks from queue
         while True:
             task = task_queue.get()
-
-            # Check for shutdown signal
             if task is None:
                 print(f"[Process {os.getpid()}] Received shutdown signal")
                 break
 
+            req_id = None
             camera_trajectory = None
-            if len(task) == 4:
-                batch_idx, video_frames, prompt, save_dir = task
-                use_lpips = False
-            elif len(task) == 5:
-                batch_idx, video_frames, prompt, save_dir, use_lpips = task
+            if len(task) == 7:
+                req_id, batch_idx, video_frames, prompt, save_dir, use_lpips, camera_trajectory = task
             elif len(task) == 6:
                 batch_idx, video_frames, prompt, save_dir, use_lpips, camera_trajectory = task
+            elif len(task) == 5:
+                batch_idx, video_frames, prompt, save_dir, use_lpips = task
+            elif len(task) == 4:
+                batch_idx, video_frames, prompt, save_dir = task
+                use_lpips = False
             else:
-                raise ValueError(f"Unexpected task format: {task}")
+                raise ValueError(f"Unexpected task format of length {len(task)}")
 
             try:
-                print(f"[Process {os.getpid()}] Processing batch {batch_idx} on GPU {gpu_id}")
-
-                # Convert PIL images to tensor
                 frames_tensors = []
                 for img in video_frames:
-                    if img.mode != 'RGB':
-                        img = img.convert('RGB')
-                    # Convert to tensor (C, H, W) in range [0, 1]
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
                     frame_tensor = torch_local.from_numpy(np.array(img)).float() / 255.0
-                    frame_tensor = frame_tensor.permute(2, 0, 1)  # HWC -> CHW
-                    frames_tensors.append(frame_tensor)
+                    frames_tensors.append(frame_tensor.permute(2, 0, 1))
 
-                # Stack to (T, C, H, W)
                 video_tensor = torch_local.stack(frames_tensors, dim=0).to(device)
-
-                gs_video, meta_view, camera_motion_score, trajectory_comparison_image = reward_3d_backend(
-                    video_tensor,
-                    camera_trajectory=camera_trajectory,
+                gs_video, meta_view, camera_motion_score, trajectory_comparison_image = (
+                    reward_3d_backend(
+                        video_tensor,
+                        camera_trajectory=camera_trajectory,
+                        trj_mode="original" if use_lpips else "extend",
+                    )
                 )
 
-                # Save gs_video and meta_view
-                print(f"[Process {os.getpid()}] Saving GS video and meta view for batch {batch_idx}")
-                import cv2 as cv2_local
-
-                # Save GS video
-                gs_video_path = os.path.join(save_dir, f"batch_{batch_idx}_gs_video.mp4")
-                gs_frames_np = (gs_video.permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8)
-                height, width = gs_frames_np.shape[1:3]
-                fourcc = cv2_local.VideoWriter_fourcc(*'mp4v')
-                gs_writer = cv2_local.VideoWriter(gs_video_path, fourcc, 24, (width, height))
-                for frame in gs_frames_np:
-                    # Convert RGB to BGR for OpenCV
-                    frame_bgr = cv2_local.cvtColor(frame, cv2_local.COLOR_RGB2BGR)
-                    gs_writer.write(frame_bgr)
-                gs_writer.release()
-                print(f"[Process {os.getpid()}] Saved GS video to {gs_video_path}")
-
-                # Save meta view (single image, not video)
-                meta_view_path = os.path.join(save_dir, f"batch_{batch_idx}_meta_view.png")
-                meta_view_np = (meta_view.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
-                # Convert RGB to BGR for OpenCV
-                meta_view_bgr = cv2_local.cvtColor(meta_view_np, cv2_local.COLOR_RGB2BGR)
-                cv2_local.imwrite(meta_view_path, meta_view_bgr)
-                print(f"[Process {os.getpid()}] Saved meta view to {meta_view_path}")
-
+                gs_video_path = ""
+                meta_view_path = ""
                 trajectory_comparison_path = ""
-                if trajectory_comparison_image is not None:
-                    trajectory_comparison_path = os.path.join(save_dir, f"batch_{batch_idx}_trajectory_comparison.png")
-                    trajectory_comparison_bgr = cv2_local.cvtColor(trajectory_comparison_image, cv2_local.COLOR_RGB2BGR)
-                    cv2_local.imwrite(trajectory_comparison_path, trajectory_comparison_bgr)
-                    print(f"[Process {os.getpid()}] Saved trajectory comparison to {trajectory_comparison_path}")
+                if save_artifacts and save_dir:
+                    import cv2 as cv2_local
 
-                # Debug: Check tensor properties
-                print(f"[Process {os.getpid()}] gs_video shape: {gs_video.shape}, dtype: {gs_video.dtype}, range: [{gs_video.min():.3f}, {gs_video.max():.3f}]")
-                print(f"[Process {os.getpid()}] meta_view shape: {meta_view.shape}, dtype: {meta_view.dtype}, range: [{meta_view.min():.3f}, {meta_view.max():.3f}]")
+                    os.makedirs(save_dir, exist_ok=True)
+                    gs_video_path = os.path.join(save_dir, f"batch_{batch_idx}_gs_video.mp4")
+                    gs_frames_np = (gs_video.permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8)
+                    height, width = gs_frames_np.shape[1:3]
+                    fourcc = cv2_local.VideoWriter_fourcc(*"mp4v")
+                    gs_writer = cv2_local.VideoWriter(gs_video_path, fourcc, 24, (width, height))
+                    for frame in gs_frames_np:
+                        gs_writer.write(cv2_local.cvtColor(frame, cv2_local.COLOR_RGB2BGR))
+                    gs_writer.release()
 
-                # Score gs_video with gs_scorer or LPIPS
-                print(f"[Process {os.getpid()}] Scoring GS video for batch {batch_idx} (lpips={use_lpips})")
+                    meta_view_path = os.path.join(save_dir, f"batch_{batch_idx}_meta_view.png")
+                    meta_view_np = (meta_view.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+                    cv2_local.imwrite(
+                        meta_view_path, cv2_local.cvtColor(meta_view_np, cv2_local.COLOR_RGB2BGR)
+                    )
+
+                    if trajectory_comparison_image is not None:
+                        trajectory_comparison_path = os.path.join(
+                            save_dir, f"batch_{batch_idx}_trajectory_comparison.png"
+                        )
+                        cv2_local.imwrite(
+                            trajectory_comparison_path,
+                            cv2_local.cvtColor(trajectory_comparison_image, cv2_local.COLOR_RGB2BGR),
+                        )
+
                 if use_lpips:
                     gs_score = compute_lpips_gs_score(gs_video, video_tensor)
                 else:
                     gs_scores = gs_scorer([prompt], [gs_video])
                     gs_score = gs_scores[0] if gs_scores else 0.0
 
-                # Score meta_view with meta_scorer (single image - Qwen or OpenAI)
-                # Need to add batch dimension for image: (3, H, W) -> (1, 3, H, W)
-                print(f"[Process {os.getpid()}] Scoring meta view for batch {batch_idx}")
-                meta_view_batch = meta_view.unsqueeze(0)  # (1, 3, H, W)
-                meta_scores = meta_scorer([prompt], [meta_view_batch])
+                meta_scores = meta_scorer([prompt], [meta_view.unsqueeze(0)])
                 meta_score = meta_scores[0] if meta_scores else 0.0
 
-                # Paper setting: R_3D = S_meta + S_recon + S_traj, each bounded in [0, 1].
                 gs_score = float(np.clip(gs_score, 0.0, 1.0))
                 meta_score = float(np.clip(meta_score, 0.0, 1.0))
                 camera_motion_score = float(np.clip(camera_motion_score, 0.0, 1.0))
                 final_score = gs_score + meta_score + camera_motion_score
 
-                print(f"[Process {os.getpid()}] Batch {batch_idx} completed:")
-                print(f"  GS score: {gs_score:.3f}, Meta score: {meta_score:.3f}, Camera motion: {camera_motion_score:.3f}, Final: {final_score:.3f}")
+                del video_tensor, gs_video, meta_view, trajectory_comparison_image
+                torch_local.cuda.empty_cache()
 
-                result_queue.put((
+                payload = (
                     batch_idx,
                     gs_score,
                     meta_score,
@@ -546,43 +528,65 @@ Format your final answer as: <Score>X</Score>
                     gs_video_path,
                     meta_view_path,
                     trajectory_comparison_path,
-                ))
-
-            except Exception as e:
-                print(f"[Process {os.getpid()}] Error processing batch {batch_idx}: {e}")
-                import traceback
+                )
+                result_queue.put(("RESULT", req_id, *payload) if req_id is not None else payload)
+            except Exception as exc:
+                print(f"[Process {os.getpid()}] Error processing batch {batch_idx}: {exc}")
                 traceback.print_exc()
-
-                # Try to recover CUDA state
                 try:
                     torch_local.cuda.empty_cache()
                     torch_local.cuda.synchronize()
-                except:
+                except Exception:
                     pass
+                fallback = (batch_idx, 0.0, 0.0, 0.0, 0.0, "", "", "")
+                result_queue.put(("RESULT", req_id, *fallback) if req_id is not None else fallback)
 
-                result_queue.put((batch_idx, 0.0, 0.0, 0.0, 0.0, "", "", ""))
-
-    except Exception as e:
-        print(f"[Process {os.getpid()}] Fatal error in worker process: {e}")
-        import traceback
+    except Exception as exc:
+        print(f"[Process {os.getpid()}] Fatal error in worker process: {exc}")
         traceback.print_exc()
-        result_queue.put(("ERROR", gpu_id))
+        result_queue.put(("ERROR", gpu_id, str(exc)))
 
 
 class MultiGPUReward3DManager:
-    """Manager for multi-GPU 3D reward evaluation."""
+    """Multi-GPU manager for 3D reward evaluation (concurrent work-stealing when num_gpus > 1)."""
 
-    def __init__(self, model_name=DEFAULT_RECONSTRUCTION_MODEL, scorer_type="qwen", use_lpips=False):
+    def __init__(
+        self,
+        model_name: str = DEFAULT_RECONSTRUCTION_MODEL,
+        scorer_type: str = "qwen",
+        use_lpips: bool = False,
+    ):
         self.model_name = model_name
         self.scorer_type = scorer_type
         self.use_lpips = use_lpips
         self.num_gpus = 0
-        self.processes = []
-        self.task_queues = []
+        self.processes: list = []
+        self.task_queues: list = []
+        self.task_queue = None
         self.result_queue = None
-        self.current_gpu_index = 0  # For round-robin assignment
-        self.call_counter = 0  # Track number of calls for logging
+        self.current_gpu_index = 0
+        self.call_counter = 0
         self.last_results = None
+        self._batch_lock = Lock()
+        self._pending: set[int] = set()
+        self._state_lock = Lock()
+        self._inflight: dict[int, dict[str, Any]] = {}
+        self._stop_event = Event()
+        self._dispatcher: Optional[Thread] = None
+        self._fatal_error: Optional[str] = None
+        self._save_artifacts = os.environ.get("REWARD_3D_SAVE_ARTIFACTS", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+        }
+
+    @property
+    def is_ready(self) -> bool:
+        return (
+            bool(self.processes)
+            and self._fatal_error is None
+            and all(p.is_alive() for p in self.processes)
+        )
 
     def initialize(self):
         if not torch.cuda.is_available():
@@ -590,69 +594,146 @@ class MultiGPUReward3DManager:
             return
 
         self.num_gpus = torch.cuda.device_count()
-        print(f"Initializing the 3D reward backend on {self.num_gpus} GPUs")
-
-        # Create shared result queue
         self.result_queue = Queue()
+        self._stop_event.clear()
+        self._fatal_error = None
 
-        # Create a task queue and worker process for each GPU
-        for gpu_id in range(self.num_gpus):
-            task_queue = Queue()
-            self.task_queues.append(task_queue)
-
-            # Start worker process
-            process = Process(
-                target=reward_3d_worker_process,
-                args=(gpu_id, self.model_name, self.scorer_type, task_queue, self.result_queue)
-            )
-            process.start()
-            self.processes.append(process)
-            print(f"Started worker process for GPU {gpu_id} (PID: {process.pid})")
-
-        # Wait for all workers to finish initialization
-        ready_count = 0
-        while ready_count < self.num_gpus:
-            msg_type, gpu_id = self.result_queue.get()
-            if msg_type == "READY":
-                print(f"Worker for GPU {gpu_id} is ready")
-                ready_count += 1
-            elif msg_type == "ERROR":
-                print(f"Worker for GPU {gpu_id} failed to initialize")
+        if self.num_gpus > 1:
+            print(f"Initializing the 3D reward backend on {self.num_gpus} GPUs (concurrent work-stealing)")
+            self.task_queue = Queue()
+            self.task_queues = [self.task_queue]
+            for gpu_id in range(self.num_gpus):
+                process = Process(
+                    target=reward_3d_worker_process,
+                    args=(gpu_id, self.model_name, self.scorer_type, self.task_queue, self.result_queue),
+                )
+                process.start()
+                self.processes.append(process)
+                print(f"Started worker process for GPU {gpu_id} (PID: {process.pid})")
+            self._wait_for_workers()
+            self._dispatcher = Thread(target=self._dispatch_loop, daemon=True)
+            self._dispatcher.start()
+        else:
+            print(f"Initializing the 3D reward backend on {self.num_gpus} GPUs")
+            for gpu_id in range(self.num_gpus):
+                task_queue = Queue()
+                self.task_queues.append(task_queue)
+                process = Process(
+                    target=reward_3d_worker_process,
+                    args=(gpu_id, self.model_name, self.scorer_type, task_queue, self.result_queue),
+                )
+                process.start()
+                self.processes.append(process)
+                print(f"Started worker process for GPU {gpu_id} (PID: {process.pid})")
+            self._wait_for_workers()
 
         print(f"Multi-GPU 3D reward backend initialized with {self.num_gpus} worker processes")
 
+    def _receive(self):
+        while True:
+            try:
+                result = self.result_queue.get(timeout=1)
+                break
+            except Empty:
+                for gpu_id, worker in enumerate(self.processes):
+                    if not worker.is_alive():
+                        self.shutdown()
+                        raise RuntimeError(f"3D reward worker {gpu_id} exited without a result")
+        if result[0] == "ERROR":
+            self.shutdown()
+            raise RuntimeError(f"3D reward worker {result[1]} failed: {result[2]}")
+        return result
+
+    def _wait_for_workers(self):
+        for _ in range(self.num_gpus):
+            _, gpu_id = self._receive()
+            print(f"Worker for GPU {gpu_id} is ready")
+
+    def _fail_all_inflight(self, err_msg: str) -> None:
+        with self._state_lock:
+            self._fatal_error = err_msg
+            for state in self._inflight.values():
+                state["error"] = err_msg
+                state["event"].set()
+
+    def _dispatch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                msg = self.result_queue.get(timeout=0.5)
+            except Empty:
+                for gpu_id, worker in enumerate(self.processes):
+                    if not worker.is_alive():
+                        self._fail_all_inflight(f"3D reward worker {gpu_id} exited without a result")
+                        return
+                continue
+            if msg[0] == "ERROR":
+                self._fail_all_inflight(f"3D reward worker {msg[1]} failed: {msg[2]}")
+                return
+            if msg[0] == "RESULT":
+                (
+                    _,
+                    req_id,
+                    batch_idx,
+                    gs_score,
+                    meta_score,
+                    camera_motion_score,
+                    final_score,
+                    gs_video_path,
+                    meta_view_path,
+                    trajectory_comparison_path,
+                ) = msg
+                with self._state_lock:
+                    state = self._inflight.get(req_id)
+                    if state is not None:
+                        state["results"][batch_idx].update(
+                            {
+                                "gs_score": float(gs_score),
+                                "meta_score": float(meta_score),
+                                "camera_motion_score": float(camera_motion_score),
+                                "final_score": float(final_score),
+                                "gs_video_path": gs_video_path,
+                                "meta_view_path": meta_view_path,
+                                "trajectory_comparison_path": trajectory_comparison_path,
+                            }
+                        )
+                        state["remaining"] -= 1
+                        if state["remaining"] <= 0:
+                            state["event"].set()
+
     def compute_batch_scores(self, batch_videos, batch_prompts, camera_trajectories=None, use_lpips=None):
-        """
-        Compute scores for a batch with load balancing across GPUs
+        return self.compute_batch_scores_with_details(
+            batch_videos, batch_prompts, camera_trajectories, use_lpips
+        )[0]
 
-        Args:
-            batch_videos: List of videos, each video is a list of frame bytes (JPEG)
-            batch_prompts: List of text prompts (length = batch_size)
-            camera_trajectories: Optional list of camera trajectories (length = batch_size)
-            use_lpips: Use LPIPS to score GS video instead of Qwen3-VL
+    def compute_batch_scores_with_details(
+        self, batch_videos, batch_prompts, camera_trajectories=None, use_lpips=None
+    ):
+        if self._dispatcher is not None and self.task_queue is not None:
+            return self._score_batch_concurrent(batch_videos, batch_prompts, camera_trajectories, use_lpips)
+        with self._batch_lock:
+            if self._pending:
+                raise RuntimeError("Previous 3D reward batch was interrupted with outstanding results")
+            return self._score_batch(batch_videos, batch_prompts, camera_trajectories, use_lpips)
 
-        Returns:
-            List of final scores (length = batch_size)
-        """
+    def _prepare_batch_inputs(self, batch_videos, batch_prompts, camera_trajectories, use_lpips):
         if use_lpips is None:
             use_lpips = self.use_lpips
-        if not self.processes:
-            print("Error: 3D reward worker processes not initialized")
-            return [0.0] * len(batch_videos)
-
         batch_size = len(batch_videos)
-        results = {
-            'final_scores': [0.0] * batch_size,
-            'gs_scores': [0.0] * batch_size,
-            'meta_scores': [0.0] * batch_size,
-            'camera_motion_scores': [0.0] * batch_size,
-        }
-
-        # Create output directory for logging
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        batch_dir = f"logs/reward_3d/call_{self.call_counter}_{timestamp}"
-        os.makedirs(batch_dir, exist_ok=True)
-        self.call_counter += 1
+        per_video_results = [
+            dict(
+                video_id=i,
+                prompt=prompt,
+                lpips=bool(use_lpips),
+                gs_score=0.0,
+                meta_score=0.0,
+                camera_motion_score=0.0,
+                final_score=0.0,
+                gs_video_path="",
+                meta_view_path="",
+                trajectory_comparison_path="",
+            )
+            for i, prompt in enumerate(batch_prompts)
+        ]
 
         if camera_trajectories is None:
             camera_trajectories = [None] * batch_size
@@ -664,90 +745,152 @@ class MultiGPUReward3DManager:
             else:
                 camera_trajectories = camera_trajectories[:batch_size]
 
-        # Prepare tasks
         tasks = []
         for batch_idx, (video_frames, prompt, camera_trajectory) in enumerate(
-            zip(batch_videos, batch_prompts, camera_trajectories)
+            zip(batch_videos, batch_prompts, camera_trajectories, strict=True)
         ):
             try:
-                # Convert frame bytes to PIL Images
-                frames = [Image.open(BytesIO(frame_bytes)).convert('RGB') for frame_bytes in video_frames]
-                print(f"Preparing batch {batch_idx}: {len(frames)} frames")
+                frames = [Image.open(BytesIO(frame_bytes)).convert("RGB") for frame_bytes in video_frames]
                 tasks.append((batch_idx, frames, prompt, use_lpips, camera_trajectory))
-            except Exception as e:
-                print(f"Error preparing batch {batch_idx}: {e}")
-                # Will use default score 0.0
+            except Exception as exc:
+                print(f"Error preparing batch {batch_idx}: {exc}")
 
-        # Distribute tasks to workers using round-robin
+        return per_video_results, tasks
+
+    def _score_batch_concurrent(self, batch_videos, batch_prompts, camera_trajectories, use_lpips):
+        if not self.processes:
+            print("Error: 3D reward worker processes not initialized")
+            return [0.0] * len(batch_videos), None
+        if self._fatal_error is not None:
+            raise RuntimeError(self._fatal_error)
+
+        per_video_results, tasks = self._prepare_batch_inputs(
+            batch_videos, batch_prompts, camera_trajectories, use_lpips
+        )
+        with self._state_lock:
+            req_id = self.call_counter
+            self.call_counter += 1
+            batch_dir = ""
+            if self._save_artifacts:
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                batch_dir = f"logs/reward_3d/call_{req_id}_{timestamp}"
+            done_event = Event()
+            if tasks:
+                self._inflight[req_id] = {
+                    "results": per_video_results,
+                    "remaining": len(tasks),
+                    "event": done_event,
+                    "error": None,
+                }
+            else:
+                done_event.set()
+
+        if tasks:
+            for batch_idx, frames, prompt, task_use_lpips, camera_trajectory in tasks:
+                self.task_queue.put(
+                    (req_id, batch_idx, frames, prompt, batch_dir, task_use_lpips, camera_trajectory)
+                )
+            done_event.wait()
+            with self._state_lock:
+                state = self._inflight.pop(req_id, None)
+            if state is not None and state.get("error"):
+                raise RuntimeError(state["error"])
+
+        if self._save_artifacts and batch_dir:
+            os.makedirs(batch_dir, exist_ok=True)
+            with open(os.path.join(batch_dir, "reward_3d_scores.json"), "w", encoding="utf-8") as handle:
+                json.dump(per_video_results, handle, ensure_ascii=False, indent=2)
+
+        final_scores = [row["final_score"] for row in per_video_results]
+        self.last_results = {
+            "batch_dir": batch_dir,
+            "final_scores": final_scores,
+            "gs_scores": [row["gs_score"] for row in per_video_results],
+            "meta_scores": [row["meta_score"] for row in per_video_results],
+            "camera_motion_scores": [row["camera_motion_score"] for row in per_video_results],
+            "per_video_results": per_video_results,
+        }
+        return final_scores, per_video_results
+
+    def _score_batch(self, batch_videos, batch_prompts, camera_trajectories, use_lpips):
+        if not self.processes:
+            print("Error: 3D reward worker processes not initialized")
+            return [0.0] * len(batch_videos), None
+
+        per_video_results, tasks = self._prepare_batch_inputs(
+            batch_videos, batch_prompts, camera_trajectories, use_lpips
+        )
+        batch_dir = ""
+        if self._save_artifacts:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            batch_dir = f"logs/reward_3d/call_{self.call_counter}_{timestamp}"
+            os.makedirs(batch_dir, exist_ok=True)
+        self.call_counter += 1
+
         for batch_idx, frames, prompt, task_use_lpips, camera_trajectory in tasks:
             gpu_idx = self.current_gpu_index % self.num_gpus
-            print(f"Assigning batch {batch_idx} to GPU {gpu_idx}")
-            # Pass batch_dir so worker can save videos
+            self._pending.add(batch_idx)
             self.task_queues[gpu_idx].put(
                 (batch_idx, frames, prompt, batch_dir, task_use_lpips, camera_trajectory)
             )
             self.current_gpu_index += 1
 
-        # Collect results
-        completed = 0
-        per_video_results = []
+        while self._pending:
+            (
+                batch_idx,
+                gs_score,
+                meta_score,
+                camera_motion_score,
+                final_score,
+                gs_video_path,
+                meta_view_path,
+                trajectory_comparison_path,
+            ) = self._receive()
+            self._pending.remove(batch_idx)
+            per_video_results[batch_idx].update(
+                {
+                    "gs_score": float(gs_score),
+                    "meta_score": float(meta_score),
+                    "camera_motion_score": float(camera_motion_score),
+                    "final_score": float(final_score),
+                    "gs_video_path": gs_video_path,
+                    "meta_view_path": meta_view_path,
+                    "trajectory_comparison_path": trajectory_comparison_path,
+                }
+            )
 
-        while completed < len(tasks):
-            batch_idx, gs_score, meta_score, camera_motion_score, final_score, gs_video_path, meta_view_path, trajectory_comparison_path = self.result_queue.get()
-            results['gs_scores'][batch_idx] = gs_score
-            results['meta_scores'][batch_idx] = meta_score
-            results['camera_motion_scores'][batch_idx] = camera_motion_score
-            results['final_scores'][batch_idx] = final_score
-            completed += 1
+        if self._save_artifacts and batch_dir:
+            results_path = os.path.join(batch_dir, "reward_3d_scores.json")
+            with open(results_path, "w", encoding="utf-8") as handle:
+                json.dump(per_video_results, handle, ensure_ascii=False, indent=2)
 
-            # Store result for logging
-            per_video_results.append({
-                "video_id": batch_idx,
-                "prompt": batch_prompts[batch_idx],
-                "gs_score": float(gs_score),
-                "meta_score": float(meta_score),
-                "camera_motion_score": float(camera_motion_score),
-                "final_score": float(final_score),
-                "lpips": bool(use_lpips),
-                "gs_video_path": gs_video_path,
-                "meta_view_path": meta_view_path,
-                "trajectory_comparison_path": trajectory_comparison_path,
-            })
-
-            print(f"Received result for batch {batch_idx}: GS={gs_score:.3f}, Meta={meta_score:.3f}, Motion={camera_motion_score:.3f}, Final={final_score:.3f}")
-            if gs_video_path:
-                print(f"  GS video: {gs_video_path}")
-            if meta_view_path:
-                print(f"  Meta view: {meta_view_path}")
-            if trajectory_comparison_path:
-                print(f"  Trajectory compare: {trajectory_comparison_path}")
-
-        # Save results to JSON file
-        results_path = os.path.join(batch_dir, "reward_3d_scores.json")
-        with open(results_path, "w", encoding="utf-8") as f:
-            json.dump(per_video_results, f, ensure_ascii=False, indent=2)
-        print(f"Saved 3D reward scores to {results_path}")
-
+        final_scores = [row["final_score"] for row in per_video_results]
         self.last_results = {
             "batch_dir": batch_dir,
-            "final_scores": list(results["final_scores"]),
-            "gs_scores": list(results["gs_scores"]),
-            "meta_scores": list(results["meta_scores"]),
-            "camera_motion_scores": list(results["camera_motion_scores"]),
+            "final_scores": final_scores,
+            "gs_scores": [row["gs_score"] for row in per_video_results],
+            "meta_scores": [row["meta_score"] for row in per_video_results],
+            "camera_motion_scores": [row["camera_motion_score"] for row in per_video_results],
             "per_video_results": per_video_results,
         }
-
-        return results['final_scores']
+        return final_scores, per_video_results
 
     def shutdown(self):
-        """Shutdown all worker processes"""
         print("Shutting down 3D reward worker processes...")
+        self._stop_event.set()
+        if self.task_queue is not None:
+            for _ in self.processes:
+                try:
+                    self.task_queue.put(None)
+                except Exception:
+                    pass
+        else:
+            for task_queue in self.task_queues:
+                try:
+                    task_queue.put(None)
+                except Exception:
+                    pass
 
-        # Send shutdown signal to all workers
-        for task_queue in self.task_queues:
-            task_queue.put(None)
-
-        # Wait for all processes to finish
         for process in self.processes:
             process.join(timeout=10)
             if process.is_alive():
@@ -755,4 +898,13 @@ class MultiGPUReward3DManager:
                 process.terminate()
                 process.join()
 
+        self.processes.clear()
+        self.task_queues.clear()
+        self.task_queue = None
+        self._pending.clear()
+        with self._state_lock:
+            self._inflight.clear()
+        self._dispatcher = None
+        self.result_queue = None
+        self.num_gpus = 0
         print("All 3D reward worker processes shut down")

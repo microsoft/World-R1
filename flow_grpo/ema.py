@@ -1,88 +1,118 @@
-# Copied from another repo, but I can't remember exactly which one.
+"""Exponential Moving Average (EMA) parameter wrapper."""
 
 from collections.abc import Iterable
+from typing import Optional
 
 import torch
 
 
 class EMAModuleWrapper:
+    """Maintains an exponential moving average of trainable model parameters."""
+
     def __init__(
-            self,
-            parameters: Iterable[torch.nn.Parameter],
-            decay: float = 0.9999,
-            update_step_interval: int = 1,
-            device: torch.device | None = None,
+        self,
+        parameters: Iterable[torch.nn.Parameter],
+        decay: float = 0.9999,
+        update_step_interval: int = 1,
+        device: Optional[torch.device] = None,
     ):
         parameters = list(parameters)
-        self.ema_parameters = [p.clone().detach().to(device) for p in parameters]
-
-        self.temp_stored_parameters = None
-
-        self.decay = decay
-        self.update_step_interval = update_step_interval
+        self.ema_parameters = [
+            p.detach().clone().to(device=device) if device is not None else p.detach().clone()
+            for p in parameters
+        ]
+        self.temp_stored_parameters: Optional[list[torch.Tensor]] = None
+        self.decay = float(decay)
+        self.update_step_interval = int(update_step_interval)
         self.device = device
 
-        # TODO: add an automatic decay calculation based on this formula:
-        # The impact of the last n steps can be calculated as:
-        #     impact = 1-(decay^n)
-        # The number of steps needed to reach a specific impact is:
-        #     n = log_decay(1-impact)
-        # The decay needed to reach a specific impact after n steps is:
-        #     decay = (1-impact)^(1/n)
-
-    def get_current_decay(self, optimization_step) -> float:
+    def get_current_decay(self, optimization_step: int) -> float:
         return min(
             (1 + optimization_step) / (10 + optimization_step),
-            self.decay
+            self.decay,
         )
 
     @torch.no_grad()
-    def step(self, parameters: Iterable[torch.nn.Parameter], optimization_step):
+    def step(self, parameters: Iterable[torch.nn.Parameter], optimization_step: int) -> None:
         parameters = list(parameters)
+        if len(parameters) != len(self.ema_parameters):
+            raise ValueError(
+                f"Expected {len(self.ema_parameters)} parameters for EMA step, got {len(parameters)}"
+            )
 
-        one_minus_decay = 1 - self.get_current_decay(optimization_step)
+        if (optimization_step + 1) % self.update_step_interval != 0:
+            return
 
-        if (optimization_step + 1) % self.update_step_interval == 0:
-            for ema_parameter, parameter in zip(self.ema_parameters, parameters, strict=True):
-                if parameter.requires_grad:
-                    if ema_parameter.device == parameter.device:
-                        ema_parameter.add_(one_minus_decay * (parameter - ema_parameter))
-                    else:
-                        # in place calculations to save memory
-                        parameter_copy = parameter.detach().to(ema_parameter.device)
-                        parameter_copy.sub_(ema_parameter)
-                        parameter_copy.mul_(one_minus_decay)
-                        ema_parameter.add_(parameter_copy)
-                        del parameter_copy
+        one_minus_decay = 1.0 - self.get_current_decay(optimization_step)
+        for ema_parameter, parameter in zip(self.ema_parameters, parameters, strict=True):
+            if not parameter.requires_grad:
+                continue
+            if ema_parameter.device == parameter.device:
+                ema_parameter.add_(one_minus_decay * (parameter.detach() - ema_parameter))
+            else:
+                parameter_copy = parameter.detach().to(
+                    device=ema_parameter.device, dtype=ema_parameter.dtype
+                )
+                parameter_copy.sub_(ema_parameter)
+                parameter_copy.mul_(one_minus_decay)
+                ema_parameter.add_(parameter_copy)
+                del parameter_copy
 
-    def to(self, device: torch.device = None, dtype: torch.dtype = None) -> None:
-        self.device = device
+    def to(
+        self,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        if device is not None:
+            self.device = device
         self.ema_parameters = [
-            p.to(device=device, dtype=dtype) if p.is_floating_point() else p.to(device=device)
+            p.to(device=self.device, dtype=dtype)
+            if p.is_floating_point()
+            else p.to(device=self.device)
             for p in self.ema_parameters
         ]
 
-    def copy_ema_to(self, parameters: Iterable[torch.nn.Parameter], store_temp: bool = True) -> None:
+    @torch.no_grad()
+    def copy_ema_to(
+        self, parameters: Iterable[torch.nn.Parameter], store_temp: bool = True
+    ) -> None:
+        # Materialize iterable once so generators are not exhausted before copying.
+        parameters = list(parameters)
         if store_temp:
-            self.temp_stored_parameters = [parameter.detach().cpu() for parameter in parameters]
+            # Always clone() so CPU parameters are never aliased to the live tensor storage.
+            self.temp_stored_parameters = [
+                parameter.detach().cpu().clone() for parameter in parameters
+            ]
+
+        for ema_parameter, parameter in zip(self.ema_parameters, parameters, strict=True):
+            parameter.data.copy_(ema_parameter.to(device=parameter.device, dtype=parameter.dtype))
+
+    @torch.no_grad()
+    def copy_temp_to(self, parameters: Iterable[torch.nn.Parameter]) -> None:
+        if self.temp_stored_parameters is None:
+            raise RuntimeError("No temporary parameters stored. Call copy_ema_to(..., store_temp=True) first.")
 
         parameters = list(parameters)
-        for ema_parameter, parameter in zip(self.ema_parameters, parameters, strict=True):
-            parameter.data.copy_(ema_parameter.to(parameter.device).data)
-
-    def copy_temp_to(self, parameters: Iterable[torch.nn.Parameter]) -> None:
         for temp_parameter, parameter in zip(self.temp_stored_parameters, parameters, strict=True):
-            parameter.data.copy_(temp_parameter.data)
+            parameter.data.copy_(temp_parameter.to(device=parameter.device, dtype=parameter.dtype))
 
         self.temp_stored_parameters = None
 
     def load_state_dict(self, state_dict: dict) -> None:
-        self.decay = self.decay if self.decay else state_dict.get("decay", self.decay)
-        self.ema_parameters = state_dict.get("ema_parameters")
-        self.to(self.device)
+        if "decay" in state_dict and state_dict["decay"] is not None:
+            self.decay = float(state_dict["decay"])
+        if "update_step_interval" in state_dict and state_dict["update_step_interval"] is not None:
+            self.update_step_interval = int(state_dict["update_step_interval"])
+        loaded_params = state_dict.get("ema_parameters")
+        if loaded_params is not None:
+            self.ema_parameters = [
+                p.detach().clone().to(device=self.device) if self.device is not None else p.detach().clone()
+                for p in loaded_params
+            ]
 
     def state_dict(self) -> dict:
         return {
             "decay": self.decay,
-            "ema_parameters": self.ema_parameters,
+            "update_step_interval": self.update_step_interval,
+            "ema_parameters": [p.detach().cpu().clone() for p in self.ema_parameters],
         }

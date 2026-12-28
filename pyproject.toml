@@ -4,10 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "world-r1"
-version = "0.1.0"
-description = "Paper-related release of World-R1"
+version = "0.2.0"
+description = "Refactored World-R1 Flow-GRPO training, camera-aware noise wrapping, and 3D reward server"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = [
+    "absl-py>=2.0.0",
+    "accelerate>=0.33.0",
+    "diffusers>=0.33.0",
+    "einops>=0.7.0",
+    "flask>=3.0.0",
+    "imageio>=2.34.0",
+    "ml-collections>=0.1.1",
+    "numpy>=1.24.0",
+    "peft>=0.12.0",
+    "pillow>=10.0.0",
+    "requests>=2.31.0",
+    "scipy>=1.11.0",
+    "torch>=2.3.0",
+    "tqdm>=4.66.0",
+    "transformers>=4.46.0",
+]
+
+[project.optional-dependencies]
+reward = [
+    "evo>=1.28.0",
+    "open-clip-torch>=2.24.0",
+    "lpips>=0.1.4",
+    "opencv-python>=4.9.0",
+    "qwen-vl-utils>=0.0.8",
+]
+dev = [
+    "pytest>=8.0.0",
+]
 
 [tool.setuptools.packages.find]
-include = ["flow_grpo*", "reward_server*"]
+include = ["config*", "flow_grpo*", "reward_server*"]

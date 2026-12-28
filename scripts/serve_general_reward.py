@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+"""HTTP server for the World-R1 general reward backend."""
+
 import argparse
 import os
 import pickle
+import signal
+import sys
 import traceback
 
-from flask import Blueprint, Flask, request
+from flask import Blueprint, Flask, jsonify, request
 
 from reward_server.general_reward import MultiGPUGeneralRewardManager
 
@@ -12,13 +16,43 @@ root = Blueprint("root", __name__)
 general_reward_manager = None
 
 
-def create_app():
+def signal_handler(sig, frame):
+    del sig, frame
     global general_reward_manager
-    general_reward_manager = MultiGPUGeneralRewardManager()
-    general_reward_manager.initialize()
+    if general_reward_manager is not None:
+        general_reward_manager.shutdown()
+    sys.exit(0)
+
+
+def create_app(manager=None):
+    global general_reward_manager
+    if manager is not None:
+        general_reward_manager = manager
+    else:
+        general_reward_manager = MultiGPUGeneralRewardManager()
+        general_reward_manager.initialize()
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+
     app = Flask(__name__)
     app.register_blueprint(root)
     return app
+
+
+@root.route("/health", methods=["GET"])
+def health():
+    ready = general_reward_manager is not None and general_reward_manager.is_ready
+    status_code = 200 if ready else 503
+    return (
+        jsonify(
+            {
+                "status": "ok" if ready else "not_ready",
+                "ready": ready,
+                "num_gpus": general_reward_manager.num_gpus if general_reward_manager is not None else 0,
+            }
+        ),
+        status_code,
+    )
 
 
 @root.route("/", methods=["POST"])
@@ -28,17 +62,17 @@ def inference():
         payload = pickle.loads(data)
         batch_images = payload["images"]
         batch_prompts = payload["prompts"]
-        batch_size = len(batch_images)
 
         global general_reward_manager
         if general_reward_manager is None:
-            outputs = [0.5] * batch_size
-        else:
-            outputs = general_reward_manager.compute_batch_scores(batch_images, batch_prompts)
+            return b"General reward server is not initialized", 503
 
+        outputs = general_reward_manager.compute_batch_scores(batch_images, batch_prompts)
         return pickle.dumps({"outputs": outputs}), 200
     except Exception:
-        return traceback.format_exc().encode("utf-8"), 500
+        tb = traceback.format_exc()
+        print(tb)
+        return tb.encode("utf-8"), 500
 
 
 HOST = "127.0.0.1"
@@ -46,8 +80,15 @@ PORT = 8090
 
 
 if __name__ == "__main__":
+    import multiprocessing as mp
+
+    try:
+        mp.set_start_method("spawn")
+    except RuntimeError:
+        pass
+
     parser = argparse.ArgumentParser(description="General reward server")
     parser.add_argument("--host", default=os.getenv("GENERAL_REWARD_HOST", HOST))
     parser.add_argument("--port", type=int, default=int(os.getenv("GENERAL_REWARD_PORT", PORT)))
     args = parser.parse_args()
-    create_app().run(args.host, args.port)
+    create_app().run(host=args.host, port=args.port, threaded=True)

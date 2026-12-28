@@ -28,17 +28,15 @@ from reward_server.depth_anything_3.utils.camera_trj_helpers import (
     render_wander_path,
     render_wobble_inter_path,
 )
-from reward_server.depth_anything_3.utils.geometry import affine_inverse, as_homogeneous, get_fov
-from reward_server.depth_anything_3.utils.logger import logger
+from reward_server.depth_anything_3.utils.geometry import affine_inverse, as_homogeneous
 
-try:
-    from gsplat import rasterization
-except ImportError:
-    logger.warn(
-        "Dependency `gsplat` is required for rendering 3DGS. "
-        "Install via: pip install git+https://github.com/nerfstudio-project/"
-        "gsplat.git@0b4dddf04cb687367602c01196913cde6a743d70"
-    )
+
+def _pixel_intrinsics(intrinsics, image_shape, *, device=None):
+    h, w = image_shape
+    K = intrinsics.to(device=device, dtype=torch.float32, copy=True)
+    K[..., 0, :] *= w
+    K[..., 1, :] *= h
+    return K
 
 
 def render_3dgs(
@@ -55,6 +53,8 @@ def render_3dgs(
     torch.Tensor,  # "batch_views 3 height width"
     torch.Tensor,  # "batch_views height width"
 ]:
+    from gsplat import rasterization
+
     # extract gaussian params
     gaussian_means = gaussian.means
     gaussian_scales = gaussian.scales
@@ -79,12 +79,7 @@ def render_3dgs(
 
     h, w = image_shape
 
-    fov_x, fov_y = get_fov(intrinsics).unbind(dim=-1)
-    tan_fov_x = (0.5 * fov_x).tan()
-    tan_fov_y = (0.5 * fov_y).tan()
-    focal_length_x = w / (2 * tan_fov_x)
-    focal_length_y = h / (2 * tan_fov_y)
-
+    Ks = _pixel_intrinsics(intrinsics, image_shape, device=gaussian_means.device).reshape(-1, num_view, 3, 3)
     view_matrix = extrinsics.float()
 
     all_images = []
@@ -99,20 +94,6 @@ def render_3dgs(
         return full_attr[idx]
 
     for i in range(batch_scene):
-        K = repeat(
-            torch.tensor(
-                [
-                    [0, 0, w / 2.0],
-                    [0, 0, h / 2.0],
-                    [0, 0, 1],
-                ]
-            ),
-            "i j -> v i j",
-            v=num_view,
-        ).to(gaussian_means)
-        K[:, 0, 0] = focal_length_x.reshape(batch_scene, num_view)[i]
-        K[:, 1, 1] = focal_length_y.reshape(batch_scene, num_view)[i]
-
         i_means = index_i_gs_attr(gaussian_means, i)  # [N, 3]
         i_scales = index_i_gs_attr(gaussian_scales, i)
         i_quats = index_i_gs_attr(gaussian_quats, i)
@@ -130,7 +111,7 @@ def render_3dgs(
             opacities=i_opacities,
             colors=i_colors,
             viewmats=i_viewmats,  # [v, 4, 4]
-            Ks=K,  # [v, 3, 3]
+            Ks=Ks[i],  # [v, 3, 3]
             backgrounds=i_backgrounds,
             render_mode=color_mode,
             width=w,
@@ -153,37 +134,15 @@ def render_3dgs(
     return torch.stack(all_images), torch.stack(all_depths)
 
 
-def run_renderer_in_chunk_w_trj_mode(
-    gaussians: Gaussians,
-    extrinsics: torch.Tensor,  # world2cam, "batch view 4 4" | "batch view 3 4"
-    intrinsics: torch.Tensor,  # unnormed intrinsics, "batch view 3 3"
-    image_shape: tuple[int, int],
-    chunk_size: Optional[int] = 8,
-    trj_mode: Literal[
-        "original",
-        "smooth",
-        "interpolate",
-        "interpolate_smooth",
-        "wander",
-        "dolly_zoom",
-        "extend",
-        "wobble_inter",
-    ] = "smooth",
-    input_shape: Optional[tuple[int, int]] = None,
-    enable_tqdm: Optional[bool] = False,
-    **kwargs,
-) -> tuple[
-    torch.Tensor,  # color, "batch view 3 height width"
-    torch.Tensor,  # depth, "batch view height width"
-]:
-    cam2world = affine_inverse(as_homogeneous(extrinsics))
-    if input_shape is not None:
-        in_h, in_w = input_shape
-    else:
-        in_h, in_w = image_shape
+def _render_cameras(extrinsics, intrinsics, input_shape, trj_mode):
+    in_h, in_w = input_shape
     intr_normed = intrinsics.clone().detach()
     intr_normed[..., 0, :] /= in_w
     intr_normed[..., 1, :] /= in_h
+    if trj_mode == "original":
+        return as_homogeneous(extrinsics), intr_normed
+
+    cam2world = affine_inverse(as_homogeneous(extrinsics))
     if extrinsics.shape[1] <= 1:
         assert trj_mode in [
             "wander",
@@ -202,10 +161,7 @@ def run_renderer_in_chunk_w_trj_mode(
         return smooth_c2ws
 
     # get rendered trj
-    if trj_mode == "original":
-        tgt_c2w = cam2world
-        tgt_intr = intr_normed
-    elif trj_mode == "smooth":
+    if trj_mode == "smooth":
         tgt_c2w = _smooth_trj_fn_batch(cam2world)
         tgt_intr = intr_normed
     elif trj_mode in ["interpolate", "interpolate_smooth", "extend"]:
@@ -308,8 +264,34 @@ def run_renderer_in_chunk_w_trj_mode(
     else:
         raise Exception(f"trj mode [{trj_mode}] is not implemented.")
 
-    _, v = tgt_c2w.shape[:2]
-    tgt_extr = affine_inverse(tgt_c2w)
+    return affine_inverse(tgt_c2w), tgt_intr
+
+
+def run_renderer_in_chunk_w_trj_mode(
+    gaussians: Gaussians,
+    extrinsics: torch.Tensor,  # world2cam, "batch view 4 4" | "batch view 3 4"
+    intrinsics: torch.Tensor,  # unnormed intrinsics, "batch view 3 3"
+    image_shape: tuple[int, int],
+    chunk_size: Optional[int] = 8,
+    trj_mode: Literal[
+        "original",
+        "smooth",
+        "interpolate",
+        "interpolate_smooth",
+        "wander",
+        "dolly_zoom",
+        "extend",
+        "wobble_inter",
+    ] = "smooth",
+    input_shape: Optional[tuple[int, int]] = None,
+    enable_tqdm: Optional[bool] = False,
+    **kwargs,
+) -> tuple[
+    torch.Tensor,  # color, "batch view 3 height width"
+    torch.Tensor,  # depth, "batch view height width"
+]:
+    tgt_extr, tgt_intr = _render_cameras(extrinsics, intrinsics, input_shape or image_shape, trj_mode)
+    v = tgt_extr.shape[1]
     if chunk_size is None:
         chunk_size = v
     chunk_size = min(v, chunk_size)

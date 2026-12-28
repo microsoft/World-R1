@@ -111,6 +111,7 @@ def export_to_gs_video(
         extrinsics=tgt_extrs,
         intrinsics=tgt_intrs,
         image_shape=(H, W),
+        input_shape=prediction.depth.shape[-2:] if intrinsics is None else (H, W),
         chunk_size=chunk_size,
         trj_mode=trj_mode,
         use_sh=True,

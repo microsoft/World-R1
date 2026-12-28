@@ -15,9 +15,10 @@
 from typing import List
 import numpy as np
 import torch
+from evo.core.geometry import GeometryException
 from evo.core.trajectory import PosePath3D
 
-from reward_server.depth_anything_3.utils.geometry import affine_inverse, affine_inverse_np
+from reward_server.depth_anything_3.utils.geometry import affine_inverse, affine_inverse_np, as_homogeneous
 
 
 def batch_apply_alignment_to_enc(
@@ -29,22 +30,16 @@ def batch_apply_alignment_to_enc(
 def batch_apply_alignment_to_ext(
     rots: torch.Tensor, trans: torch.Tensor, scales: torch.Tensor, ext: torch.Tensor
 ):
-    device, _ = ext.device, ext.dtype
-    if ext.shape[-2:] == (3, 4):
-        pad = torch.zeros((*ext.shape[:-2], 4, 4), dtype=ext.dtype, device=device)
-        pad[..., :3, :4] = ext
-        pad[..., 3, 3] = 1.0
-        ext = pad
-    pose_est = affine_inverse(ext)
+    pose_est = affine_inverse(as_homogeneous(ext))
     pose_new_align_rot = rots[:, None] @ pose_est[..., :3, :3]
     pose_new_align_trans = (
         scales[:, None, None] * (rots[:, None] @ pose_est[..., :3, 3:])[..., 0] + trans[:, None]
     )
-    pose_new_align = torch.zeros_like(ext)
+    pose_new_align = torch.zeros_like(pose_est)
     pose_new_align[..., :3, :3] = pose_new_align_rot
     pose_new_align[..., :3, 3] = pose_new_align_trans
     pose_new_align[..., 3, 3] = 1.0
-    return affine_inverse(pose_new_align)[:, :3]
+    return affine_inverse(pose_new_align)[..., : ext.shape[-2], :]
 
 
 def batch_align_poses_umeyama(ext_ref: torch.Tensor, ext_est: torch.Tensor):
@@ -126,33 +121,39 @@ def _ransac_align_sim3(
 
     P_ref_all = pose_ref[:, :3, 3]
 
+    def evaluate(r, t, s):
+        pose_h = _apply_sim3_to_poses(pose_est, r, t, s)
+        errs = np.linalg.norm(pose_h[:, :3, 3] - P_ref_all, axis=1)
+        inliers = errs <= inlier_thresh
+        k = int(inliers.sum())
+        mean_err = float(errs[inliers].mean()) if k > 0 else np.inf
+        return (k, -mean_err), inliers
+
     best_model = (r0, t0, s0)
     best_inliers = None
-    best_score = (-1, np.inf)  # (num_inliers, mean_err)
+    best_score, _ = evaluate(*best_model)
 
     for _ in range(max_iters):
         sample = rng.choice(idx_all, size=sub_n, replace=False)
         try:
             r, t, s, _ = _umeyama_sim3_from_paths(pose_ref[sample], pose_est[sample])
-        except Exception:
+        except GeometryException:
             continue
-        pose_h = _apply_sim3_to_poses(pose_est, r, t, s)
-        P_h = pose_h[:, :3, 3]
-        errs = np.linalg.norm(P_h - P_ref_all, axis=1)  # Match by same index
-        inliers = errs <= inlier_thresh
-        k = int(inliers.sum())
-        mean_err = float(errs[inliers].mean()) if k > 0 else np.inf
-        if (k > best_score[0]) or (k == best_score[0] and mean_err < best_score[1]):
-            best_score = (k, mean_err)
+        score, inliers = evaluate(r, t, s)
+        if score > best_score:
+            best_score = score
             best_model = (r, t, s)
             best_inliers = inliers
 
     # Fit again with best inliers
-    if best_inliers is not None and best_inliers.sum() >= 3:
-        r, t, s, _ = _umeyama_sim3_from_paths(pose_ref[best_inliers], pose_est[best_inliers])
-    else:
-        r, t, s = best_model
-    return r, t, s
+    if best_inliers is not None and best_score[0] >= 3:
+        try:
+            r, t, s, _ = _umeyama_sim3_from_paths(pose_ref[best_inliers], pose_est[best_inliers])
+        except GeometryException:
+            return best_model
+        if evaluate(r, t, s)[0] > best_score:
+            return r, t, s
+    return best_model
 
 
 def align_poses_umeyama(

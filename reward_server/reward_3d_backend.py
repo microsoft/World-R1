@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 from PIL import Image
+from scipy.spatial.transform import Rotation
 from typing import List, Tuple, Optional
 import os
 import sys
@@ -23,10 +24,6 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-
-from reward_server.depth_anything_3.api import DepthAnything3
-from reward_server.depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
-from reward_server.depth_anything_3.utils.visualize import vis_depth_map_tensor
 
 DEFAULT_RECONSTRUCTION_MODEL = "depth-anything/" + "DA3-GIANT"
 
@@ -41,6 +38,8 @@ class Reward3DBackend:
             device: Device to run on (cuda/cpu)
             model_name: Reconstruction model name to load
         """
+        from reward_server.depth_anything_3.api import DepthAnything3
+
         self.device = device
         self.model_name = model_name
 
@@ -53,7 +52,7 @@ class Reward3DBackend:
         self,
         frames: List[np.ndarray],
         process_res: int = 504,
-        gs_render_size: Tuple[int, int] = (512, 512),
+        gs_render_size: Optional[Tuple[int, int]] = None,
         trj_mode: str = "extend",
         chunk_size: int = 4,
         camera_trajectory=None,
@@ -64,7 +63,7 @@ class Reward3DBackend:
         Args:
             frames: List of RGB frames as numpy arrays (H, W, 3) in range [0, 255]
             process_res: Processing resolution for reconstruction
-            gs_render_size: Output size for GS rendering (H, W)
+            gs_render_size: Output size (H, W). Defaults to the processed image dimensions for both renders.
             trj_mode: Trajectory mode for GS rendering ('extend', 'interpolate', etc.)
             chunk_size: Chunk size for rendering
             camera_trajectory: Target camera trajectory for motion similarity scoring
@@ -88,16 +87,17 @@ class Reward3DBackend:
 
         # Generate GS video
         print("Generating GS video...")
+        render_size = gs_render_size or prediction.processed_images.shape[1:3]
         gs_video = self._generate_gs_video(
             prediction,
-            render_size=gs_render_size,
+            render_size=render_size,
             trj_mode=trj_mode,
             chunk_size=chunk_size,
         )
 
         # Generate meta view (single GS-rendered image from farthest camera)
         print("Generating meta view...")
-        meta_view = self._generate_meta_view(prediction, render_size=gs_render_size)
+        meta_view = self._generate_meta_view(prediction, render_size=render_size)
 
         # Compute camera motion score
         print("Computing camera motion score...")
@@ -129,6 +129,8 @@ class Reward3DBackend:
         Returns:
             gs_video: (T, 3, H, W) tensor in range [0, 1]
         """
+        from reward_server.depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
+
         gaussians = prediction.gaussians
 
         # Prepare extrinsics and intrinsics
@@ -147,6 +149,7 @@ class Reward3DBackend:
             extrinsics=extrinsics,
             intrinsics=intrinsics,
             image_shape=(H, W),
+            input_shape=prediction.processed_images.shape[1:3],
             chunk_size=chunk_size,
             trj_mode=trj_mode,
             use_sh=True,
@@ -213,9 +216,9 @@ class Reward3DBackend:
         meta_extrinsics = extrinsics[farthest_idx:farthest_idx+1]  # (1, 4, 4)
         meta_intrinsics = intrinsics[farthest_idx:farthest_idx+1].clone()  # (1, 3, 3)
 
-        # Normalize intrinsics by dividing by image dimensions
-        meta_intrinsics[:, 0, :] /= W  # Normalize x coordinates
-        meta_intrinsics[:, 1, :] /= H  # Normalize y coordinates
+        in_h, in_w = prediction.processed_images.shape[1:3]
+        meta_intrinsics[:, 0, :] /= in_w
+        meta_intrinsics[:, 1, :] /= in_h
 
         # Render GS directly using render_3dgs
         color, _ = render_3dgs(
@@ -328,13 +331,14 @@ class Reward3DBackend:
         return poses[indices]
 
     def _align_pose_sequence_to_first(self, poses: np.ndarray) -> np.ndarray:
-        first_inv = np.linalg.inv(poses[0])
-        return np.stack([first_inv @ pose for pose in poses], axis=0)
+        # Subtract large world coordinates before rotating into the first camera frame.
+        centered = poses.copy()
+        centered[:, :3, 3] -= poses[0, :3, 3]
+        return np.linalg.inv(centered[0]) @ centered
 
     def _rotation_geodesic_deg(self, rot_a: np.ndarray, rot_b: np.ndarray) -> float:
-        rel = rot_a.T @ rot_b
-        trace = np.clip((np.trace(rel) - 1.0) * 0.5, -1.0, 1.0)
-        return float(np.degrees(np.arccos(trace)))
+        rel = rot_a.astype(np.float64).T @ rot_b
+        return float(np.degrees(Rotation.from_matrix(rel).magnitude()))
 
     def _total_rotation_deg(self, poses: np.ndarray) -> float:
         if len(poses) < 2:
@@ -548,23 +552,19 @@ class Reward3DBackend:
             print("Camera trajectory missing or invalid; motion score set to 0.0")
             return 0.0, None, None
 
-        target_extrinsics = np.stack(
-            [np.linalg.inv(pose) for pose in target_poses],
-            axis=0,
-        ).astype(np.float32)
-
-        common_len = min(pred_extrinsics.shape[0], target_extrinsics.shape[0])
+        common_len = min(pred_extrinsics.shape[0], target_poses.shape[0])
         if common_len < 2:
             return 0.0, None, None
 
         pred_extrinsics = self._resample_pose_sequence(pred_extrinsics, common_len)
-        target_extrinsics = self._resample_pose_sequence(target_extrinsics, common_len)
+        target_poses = self._resample_pose_sequence(target_poses, common_len)
 
-        target_pose_rel = self._align_pose_sequence_to_first(affine_inverse_np(target_extrinsics))
+        target_pose_rel = self._align_pose_sequence_to_first(target_poses)
         target_trans_total = self._total_translation(target_pose_rel[:, :3, 3])
 
         pred_extrinsics_aligned = pred_extrinsics
         if target_trans_total >= 1e-4:
+            target_extrinsics = np.linalg.inv(target_poses)
             try:
                 _, _, _, pred_extrinsics_aligned = align_poses_umeyama(
                     target_extrinsics,
@@ -584,8 +584,9 @@ class Reward3DBackend:
         self,
         video_tensor: torch.Tensor,
         process_res: int = 504,
-        gs_render_size: Tuple[int, int] = (512, 512),
+        gs_render_size: Optional[Tuple[int, int]] = None,
         camera_trajectory=None,
+        trj_mode: str = "extend",
     ) -> Tuple[torch.Tensor, torch.Tensor, float, Optional[np.ndarray]]:
         """
         Process video tensor and return gs_video and meta_view
@@ -593,8 +594,9 @@ class Reward3DBackend:
         Args:
             video_tensor: Video tensor (1, T, C, H, W) or (T, C, H, W) in range [0, 1]
             process_res: Processing resolution for reconstruction
-            gs_render_size: Output size for GS rendering
+            gs_render_size: Output size (H, W). Defaults to the processed image dimensions.
             camera_trajectory: Target camera trajectory for motion similarity scoring
+            trj_mode: Use original camera poses for framewise reconstruction metrics.
 
         Returns:
             gs_video: (T, 3, H, W) tensor in range [0, 1] - video sequence
@@ -620,6 +622,7 @@ class Reward3DBackend:
             process_res=process_res,
             gs_render_size=gs_render_size,
             camera_trajectory=camera_trajectory,
+            trj_mode=trj_mode,
         )
 
         return gs_video, meta_view, camera_motion_score, trajectory_comparison_image

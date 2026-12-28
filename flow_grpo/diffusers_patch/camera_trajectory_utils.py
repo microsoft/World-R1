@@ -7,15 +7,15 @@ Source note:
   synthesize camera trajectories and inject them into the latent rollout.
 """
 
-import torch
-import torch.nn.functional as F
-import numpy as np
 import math
-from typing import List, Dict, Tuple, Optional, Union
-from einops import rearrange
-import rp
 import os
 import re
+from typing import Dict, List, Optional, Tuple, Union
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from einops import rearrange
 
 
 # Camera movement definitions
@@ -183,12 +183,12 @@ class TrajectoryGenerator:
                 current_mat[:3, 3] = pos
 
             elif layout_name.startswith("orbit"):
-                center = self.start_pos + np.array([0, 0, -orbit_radius])
+                center = self.start_pos + np.array([0, 0, orbit_radius])
                 angle = orbit_arc * progress if "left" in layout_name else -orbit_arc * progress
                 rad = np.radians(angle)
 
                 new_x = center[0] + orbit_radius * np.sin(rad)
-                new_z = center[2] + orbit_radius * np.cos(rad)
+                new_z = center[2] - orbit_radius * np.cos(rad)
                 current_mat[:3, 3] = [new_x, self.start_pos[1], new_z]
 
                 rot_mat = self.get_compound_rotation_matrix(-angle, pitch_i, roll_i)
@@ -376,35 +376,35 @@ def expand_prompts_for_batch(
 
 def remove_camera_keywords_from_prompts(prompts: Union[str, List[str]]) -> Union[str, List[str]]:
     """
-    Remove all camera movement keywords from prompts.
-
-    This is useful for testing whether noise wrapping is responsible for video motion.
-    By removing camera keywords while keeping noise wrapping active, you can isolate
-    the effect of noise wrapping alone.
-
-    Args:
-        prompts: Single prompt string or list of prompts
-
-    Returns:
-        Cleaned prompts with camera keywords removed
+    Remove all camera movement keywords from prompts while cleaning up stray
+    camera lead-ins and punctuation (e.g., "Camera push in, then pan left. A dog" -> "A dog").
     """
     is_single = isinstance(prompts, str)
-    if is_single:
-        prompts = [prompts]
+    prompt_list = [prompts] if is_single else list(prompts)
+
+    # Sort longest phrases first so composite phrases are stripped before primitives.
+    phrases = sorted(
+        {info["prompt"] for info in layout_info.values()},
+        key=len,
+        reverse=True,
+    )
 
     cleaned_prompts = []
-
-    for prompt in prompts:
+    for prompt in prompt_list:
         cleaned = prompt
-        # Remove all camera movement keyword phrases
-        for info in layout_info.values():
-            movement_prompt = info['prompt']
-            # Case-insensitive replacement
-            import re
-            cleaned = re.sub(re.escape(movement_prompt), '', cleaned, flags=re.IGNORECASE)
-
-        # Clean up extra spaces
-        cleaned = ' '.join(cleaned.split())
+        for phrase in phrases:
+            cleaned = re.sub(
+                rf"(?<![a-zA-Z]){re.escape(phrase)}(?![a-zA-Z])",
+                "",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        # Strip empty connectors left behind after removing camera phrases
+        cleaned = re.sub(r"\bcamera\b\s*(?:(?:,|\bthen\b|\band\b|\s)*)[.,;:!?]*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^\s*(?:,|\bthen\b|\band\b|[.;:])+\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
+        cleaned = re.sub(r"\s+([.,;:!?])", r"\1", cleaned)
+        cleaned = " ".join(cleaned.split()).strip()
         cleaned_prompts.append(cleaned)
 
     return cleaned_prompts[0] if is_single else cleaned_prompts
@@ -413,7 +413,7 @@ def remove_camera_keywords_from_prompts(prompts: Union[str, List[str]]) -> Union
 def concatenate_camera_trajectories(
     trajectory_names: List[str],
     frames_per_trajectory: int = 81,
-    start_position: List[float] = [3390, 1380, 240],
+    start_position: Optional[List[float]] = None,
     motion_profiles: Optional[List[Dict[str, float]]] = None,
 ) -> Dict[str, str]:
     """
@@ -427,6 +427,8 @@ def concatenate_camera_trajectories(
     Returns:
         Dictionary mapping frame keys to camera matrix strings
     """
+    if start_position is None:
+        start_position = [3390.0, 1380.0, 240.0]
     if not trajectory_names:
         # No camera movements detected, return identity trajectory
         generator = TrajectoryGenerator(start_position, num_frames=frames_per_trajectory)
@@ -506,6 +508,7 @@ def get_camera_trajectories_for_batch(
     with individual prompts instead of collapsing a whole batch to the first
     detected camera motion sequence.
     """
+    force_camera_movement = force_camera_movement or None
     expanded_prompts = expand_prompts_for_batch(prompts, batch_size=batch_size)
     trajectories = []
     detected_movements_batch = []
@@ -708,7 +711,7 @@ def unique_pixels(image):
     return unique_colors, counts, index_matrix
 
 
-def sum_indexed_values(image, index_matrix):
+def sum_indexed_values(image, index_matrix, num_groups=None):
     """
     Sum the values in the CHW image tensor based on the indices specified in the HW index matrix.
 
@@ -718,15 +721,15 @@ def sum_indexed_values(image, index_matrix):
         index_matrix (torch.Tensor): Index matrix tensor of shape [H, W] containing indices
                                      specifying the mapping of each pixel to its corresponding
                                      unique value.
-                                     Indices range [0, U), where U is the number of unique indices
+                                     Indices range [0, U).
+        num_groups: Number of output rows, including unused source pixels.
 
     Returns:
         torch.Tensor: Tensor of shape [U, C] representing the sum of values in the image tensor
-                      based on the indices in the index matrix, where U is the number of unique
-                      indices in the index matrix.
+                      based on the indices in the index matrix.
     """
     c, h, w = image.shape
-    u = index_matrix.max() + 1
+    u = index_matrix.max() + 1 if num_groups is None else num_groups
 
     # Rearrange the image tensor from [c, h, w] to [h, w, c] using einops
     pixels = rearrange(image, "c h w -> h w c")
@@ -785,13 +788,13 @@ def indexed_to_image(index_matrix, unique_colors):
     return image
 
 
-def regaussianize(noise):
+def regaussianize(noise, *, source_ids=None, valid=None, num_sources=None):
     """
     Regaussianize warped noise to maintain Gaussian distribution properties.
 
     This is critical for noise warping - after warping, some pixels may be duplicated
     or stretched, breaking the Gaussian distribution. This function fixes that by:
-    1. Finding groups of identical pixels (from warping)
+    1. Grouping copies of each source pixel
     2. Generating fresh random noise
     3. Averaging the fresh noise within each group
     4. Adjusting variance based on group sizes
@@ -799,60 +802,171 @@ def regaussianize(noise):
 
     Args:
         noise: Tensor of shape [C, H, W]
+        source_ids: Source index per position, or group by complete vectors if omitted.
+        valid: Positions referencing a source in this step. Defaults to all positions.
+        num_sources: Number of pixels in the source grid.
 
     Returns:
         output: Regaussianized noise of shape [C, H, W]
         counts_image: Weight/count image of shape [1, H, W]
     """
-    c, hs, ws = noise.shape
-
-    # Find unique pixel values, their indices, and counts in the pixelated noise image
-    unique_colors, counts, index_matrix = unique_pixels(noise[:1])
-    u = len(unique_colors)
-    assert unique_colors.shape == (u, 1)
-    assert counts.shape == (u,)
-    assert index_matrix.max() == u - 1
-    assert index_matrix.min() == 0
-    assert index_matrix.shape == (hs, ws)
+    if source_ids is None:
+        colors, _, source_ids = unique_pixels(noise)
+        num_sources = len(colors)
+    if valid is None:
+        valid = torch.ones_like(source_ids, dtype=torch.bool)
+    counts = sum_indexed_values(valid[None].long(), source_ids, num_sources)[:, 0]
 
     foreign_noise = torch.randn_like(noise)
-    assert foreign_noise.shape == noise.shape == (c, hs, ws)
-
-    summed_foreign_noise_colors = sum_indexed_values(foreign_noise, index_matrix)
-    assert summed_foreign_noise_colors.shape == (u, c)
-
-    meaned_foreign_noise_colors = summed_foreign_noise_colors / rearrange(counts, "u -> u 1")
-    assert meaned_foreign_noise_colors.shape == (u, c)
-
-    meaned_foreign_noise = indexed_to_image(index_matrix, meaned_foreign_noise_colors)
-    assert meaned_foreign_noise.shape == (c, hs, ws)
-
-    zeroed_foreign_noise = foreign_noise - meaned_foreign_noise
-    assert zeroed_foreign_noise.shape == (c, hs, ws)
-
-    counts_as_colors = rearrange(counts, "u -> u 1")
-    counts_image = indexed_to_image(index_matrix, counts_as_colors)
-    assert counts_image.shape == (1, hs, ws)
-
-    # To upsample noise, we must first divide by the area then add zero-sum-noise
-    output = noise
-    output = output / counts_image ** .5
-    output = output + zeroed_foreign_noise
-
-    assert output.shape == noise.shape == (c, hs, ws)
-
-    return output, counts_image
+    sums = sum_indexed_values(foreign_noise * valid, source_ids, len(counts))
+    mean = indexed_to_image(source_ids, sums / counts.clamp_min(1)[:, None])
+    counts_image = torch.where(valid, counts[source_ids], 1)[None]
+    output = noise / counts_image.sqrt() + (foreign_noise - mean)
+    return torch.where(valid, output, foreign_noise).to(noise.dtype), counts_image
 
 
-# Use rp package functions directly
-torch_remap_image = rp.torch_remap_image
-torch_scatter_add_image = rp.torch_scatter_add_image
-torch_resize_image = rp.torch_resize_image
+def torch_remap_image(
+    image: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    relative: bool = False,
+    interp: str = "bilinear",
+    add_alpha_mask: bool = False,
+) -> torch.Tensor:
+    """Pure-PyTorch drop-in replacement for `rp.torch_remap_image` on `[C, H, W]` tensors."""
+    if image.ndim != 3:
+        raise ValueError(f"Expected CHW image tensor, got shape {tuple(image.shape)}")
+    _, h, w = image.shape
+    device = image.device
+    orig_dtype = image.dtype
+
+    x_t = x.to(device=device, dtype=torch.float32)
+    y_t = y.to(device=device, dtype=torch.float32)
+    if relative:
+        base_y, base_x = torch.meshgrid(
+            torch.arange(h, device=device, dtype=torch.float32),
+            torch.arange(w, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        x_t = base_x + x_t
+        y_t = base_y + y_t
+
+    src = image.float()
+    if add_alpha_mask:
+        alpha = torch.ones((1, h, w), device=device, dtype=torch.float32)
+        src = torch.cat([src, alpha], dim=0)
+
+    # Pixel-center convention (align_corners=False): pixel i sits at (2*i + 1) / size - 1,
+    # so [-0.5, size - 0.5] maps exactly to [-1, 1] and matches OpenCV/rp remap semantics.
+    norm_x = (2.0 * x_t + 1.0) / w - 1.0
+    norm_y = (2.0 * y_t + 1.0) / h - 1.0
+
+    grid = torch.stack([norm_x, norm_y], dim=-1).unsqueeze(0)  # [1, H, W, 2]
+    mode_map = {"nearest": "nearest", "bilinear": "bilinear", "linear": "bilinear", "bicubic": "bicubic"}
+    if interp not in mode_map:
+        raise ValueError(f"Unsupported interpolation mode: {interp!r}")
+    sampled = F.grid_sample(
+        src.unsqueeze(0),
+        grid,
+        mode=mode_map[interp],
+        padding_mode="zeros",
+        align_corners=False,
+    ).squeeze(0)
+    return sampled.to(dtype=orig_dtype) if not add_alpha_mask else sampled
+
+
+def torch_scatter_add_image(
+    image: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    height: Optional[int] = None,
+    width: Optional[int] = None,
+    relative: bool = False,
+    interp: str = "floor",
+    prepend_ones: bool = False,
+) -> torch.Tensor:
+    """Pure-PyTorch drop-in replacement for `rp.torch_scatter_add_image` on `[C, H, W]` tensors."""
+    if image.ndim != 3:
+        raise ValueError(f"Expected CHW image tensor, got shape {tuple(image.shape)}")
+    _, in_h, in_w = image.shape
+    out_h = in_h if height is None else int(height)
+    out_w = in_w if width is None else int(width)
+    device = image.device
+
+    x_t = x.to(device=device, dtype=torch.float32)
+    y_t = y.to(device=device, dtype=torch.float32)
+    if relative:
+        base_y, base_x = torch.meshgrid(
+            torch.arange(in_h, device=device, dtype=torch.float32),
+            torch.arange(in_w, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        x_t = base_x + x_t
+        y_t = base_y + y_t
+
+    if interp == "floor":
+        xi = torch.floor(x_t).long()
+        yi = torch.floor(y_t).long()
+    elif interp == "round":
+        xi = torch.round(x_t).long()
+        yi = torch.round(y_t).long()
+    else:
+        raise ValueError(f"Unsupported scatter interp mode: {interp!r}")
+
+    is_bool = image.dtype == torch.bool
+    src = image.to(dtype=torch.int64) if is_bool else image
+    if prepend_ones:
+        ones = torch.ones((1, in_h, in_w), device=device, dtype=src.dtype)
+        src = torch.cat([ones, src], dim=0)
+
+    out_c = src.shape[0]
+    valid = (xi >= 0) & (xi < out_w) & (yi >= 0) & (yi < out_h)
+    valid_flat = valid.reshape(-1)
+    flat_idx = (yi * out_w + xi).reshape(-1)[valid_flat]
+    src_flat = src.reshape(out_c, -1)[:, valid_flat]
+
+    out = torch.zeros((out_c, out_h * out_w), device=device, dtype=src.dtype)
+    if flat_idx.numel() > 0:
+        out.index_add_(1, flat_idx, src_flat)
+    out = out.view(out_c, out_h, out_w)
+    return out.bool() if is_bool else out
+
+
+def torch_resize_image(
+    image: torch.Tensor,
+    size: Tuple[int, int],
+    interp: str = "bilinear",
+) -> torch.Tensor:
+    """Pure-PyTorch drop-in replacement for `rp.torch_resize_image` on `[C, H, W]` tensors."""
+    if image.ndim != 3:
+        raise ValueError(f"Expected CHW image tensor, got shape {tuple(image.shape)}")
+    target_h, target_w = int(size[0]), int(size[1])
+    if image.shape[1] == target_h and image.shape[2] == target_w:
+        return image.clone()
+    mode_map = {
+        "nearest": "nearest",
+        "bilinear": "bilinear",
+        "linear": "bilinear",
+        "bicubic": "bicubic",
+        "area": "area",
+    }
+    if interp not in mode_map:
+        raise ValueError(f"Unsupported resize interpolation mode: {interp!r}")
+    mode = mode_map[interp]
+    kwargs = {"align_corners": False} if mode in {"bilinear", "bicubic"} else {}
+    orig_dtype = image.dtype
+    resized = F.interpolate(
+        image.float().unsqueeze(0),
+        size=(target_h, target_w),
+        mode=mode,
+        **kwargs,
+    ).squeeze(0)
+    return resized.to(dtype=orig_dtype)
 
 
 def resize_noise(noise: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
     """
-    Variance-preserving noise resize (shrink-only), matching ref_code/noise_wrap.py:resize_noise.
+    Variance-preserving noise resize (shrink-only).
 
     Why: using bilinear/area interpolation for noise introduces cross-correlation and changes statistics.
     This uses scatter-add binning + sqrt(count) normalization to keep std≈1 without adding correlation.
@@ -870,8 +984,6 @@ def resize_noise(noise: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
     assert new_h <= old_h, "resize_noise is shrink-only (new_h must be <= old_h)"
     assert new_w <= old_w, "resize_noise is shrink-only (new_w must be <= old_w)"
 
-    # Cache coordinate grids; they are constant for a given (in_h,in_w,out_h,out_w,device).
-    # This is important because resize_noise is called once per frame.
     global _resize_noise_grid_cache
     try:
         _resize_noise_grid_cache
@@ -882,19 +994,13 @@ def resize_noise(noise: torch.Tensor, size: Tuple[int, int]) -> torch.Tensor:
     if cache_key in _resize_noise_grid_cache:
         x, y = _resize_noise_grid_cache[cache_key]
     else:
-        # Use float32 coordinates to avoid precision issues in indexing/scatter.
-        import torch as _torch
-
-        x, y = rp.xy_torch_matrices(
-            old_h,
-            old_w,
-            max_x=new_w,
-            max_y=new_h,
-            device=noise.device,
-            dtype=_torch.float32,
+        y, x = torch.meshgrid(
+            torch.arange(old_h, device=noise.device) * new_h // old_h,
+            torch.arange(old_w, device=noise.device) * new_w // old_w,
+            indexing="ij",
         )
         _resize_noise_grid_cache[cache_key] = (x, y)
-    resized = rp.torch_scatter_add_image(
+    resized = torch_scatter_add_image(
         noise,
         x,
         y,
@@ -978,10 +1084,10 @@ def warp_xyωc(I, F, xy_mode="none", expand_only=False):
     3. Weighted averaging for overlapping regions
 
     Args:
-        I: Input state [ω x y c]·h·w where ω=weights, x,y are offsets, c is noise
+        I: Input state [x y ω c]·h·w where ω=weights, x,y are offsets, c is noise
         F: Flow field [x y]·h·w
         xy_mode: 'none' or 'float' for position tracking
-        expand_only: If True, only do expansion (for ablation)
+        expand_only: If True, only do expansion. A string selects raw interpolation.
 
     Returns:
         Warped state with same shape as I
@@ -989,7 +1095,7 @@ def warp_xyωc(I, F, xy_mode="none", expand_only=False):
     # Input assertions
     assert F.device == I.device
     assert F.ndim == 3, str(F.shape) + ' F stands for flow, and its in [x y]·h·w form'
-    assert I.ndim == 3, str(I.shape) + ' I stands for input, in [ω x y c]·h·w form where ω=weights, x and y are offsets, and c is num noise channels'
+    assert I.ndim == 3, str(I.shape) + ' I stands for input, in [x y ω c]·h·w form where ω=weights, x and y are offsets, and c is num noise channels'
     xyωc, h, w = I.shape
     assert F.shape == (2, h, w)  # Should be [x y]·h·w
     device = I.device
@@ -1001,60 +1107,42 @@ def warp_xyωc(I, F, xy_mode="none", expand_only=False):
     xyω = 3      # I[:xyω]
     ω = 2        # I[ω]     // index of weight channel
     c = xyωc - xyω  # I[-c:]   // num noise channels
-    ωc = xyωc - xy  # I[-ωc:]
     w_dim = 2
     assert c, 'I has no noise channels. There is nothing to warp.'
     assert (I[ω] > 0).all(), 'All weights should be greater than 0'
 
-    # Compute the grid of xy indices
-    grid = xy_meshgrid_like_image(I)
-    assert grid.shape == (2, h, w)  # Shape is [x y]·h·w
+    if isinstance(expand_only, str):
+        pre_expand = torch_remap_image(I, *-F, relative=True, interp=expand_only)
+        pre_expand[ω].masked_fill_(pre_expand[ω] == 0, 1)
+        pre_expand[-c:] = torch.randn_like(pre_expand[-c:]) * (pre_expand[-c:] == 0) + pre_expand[-c:]
+        return pre_expand
 
-    # The default values we initialize to
-    init = torch.empty_like(I)
-    init[:xy] = 0
-    init[ω] = 1
-    init[-c:] = 0
-
-    # Calculate initial pre-expand
-    pre_expand = torch.empty_like(I)
-
-    # ABLATION STUFF
-    interp = 'nearest' if not isinstance(expand_only, str) else expand_only
-    regauss = not isinstance(expand_only, str)
-    F_index = F
-    if interp == 'nearest':
-        F_index = F_index.round()
-
-    pre_expand[:xy] = torch_remap_image(I[:xy], *-F, relative=True, interp=interp)
-    pre_expand[-ωc:] = torch_remap_image(I[-ωc:], *-F, relative=True, interp=interp)
-    pre_expand[ω][pre_expand[ω] == 0] = 1  # Give new noise regions a weight of 1
-
+    flow = F.float()
+    grid = xy_meshgrid_like_image(flow)
+    ids = torch.arange(h * w, device=device).view(h, w)
+    src_x, src_y, hit = torch_remap_image(
+        grid, *-flow, relative=True, interp="nearest", add_alpha_mask=True
+    )
+    hit = hit.bool()
+    source = torch.where(hit, src_y.long() * w + src_x.long(), ids)
+    pre_expand = I.flatten(1)[:, source]
+    pre_expand[:xy].masked_fill_(~hit, 0)
+    pre_expand[ω].masked_fill_(~hit, 1)
     if expand_only:
-        if regauss:
-            # This is an ablation option - simple warp + regaussianize
-            pre_expand[-c:] = regaussianize(pre_expand[-c:])[0]
-        else:
-            # Turn zeroes to noise
-            pre_expand[-c:] = torch.randn_like(pre_expand[-c:]) * (pre_expand[-c:] == 0) + pre_expand[-c:]
+        pre_expand[-c:], _ = regaussianize(
+            pre_expand[-c:], source_ids=source, valid=hit, num_sources=h * w
+        )
         return pre_expand
 
     # Calculate initial pre-shrink
     pre_shrink = I.clone()
     pre_shrink[:xy] += F
 
-    # Pre-Shrink mask - discard out-of-bounds pixels
-    pos = (grid + pre_shrink[:xy]).round()
+    scat_xy = pre_shrink[:xy].round()
+    pos = grid + scat_xy
     in_bounds = (0 <= pos[x]) & (pos[x] < w) & (0 <= pos[y]) & (pos[y] < h)
-    in_bounds = in_bounds[None]  # Match the shape of the input
-    out_of_bounds = ~in_bounds
-    assert out_of_bounds.dtype == torch.bool
-    assert out_of_bounds.shape == (1, h, w)
-    assert pre_shrink.shape == init.shape
-    pre_shrink = torch.where(out_of_bounds, init, pre_shrink)
 
     # Deal with shrink positions offsets
-    scat_xy = pre_shrink[:xy].round()
     pre_shrink[:xy] -= scat_xy
 
     # FLOATING POINT POSITIONS
@@ -1074,15 +1162,17 @@ def warp_xyωc(I, F, xy_mode="none", expand_only=False):
     shrink_mask = scat(shrink_mask)
     assert shrink_mask.dtype == torch.bool
 
-    # Remove the expansion points where we'll use shrink
-    pre_expand = torch.where(shrink_mask, init, pre_expand)
-
     # Horizontally Concat
     concat_dim = w_dim
     concat = torch.concat([pre_shrink, pre_expand], dim=concat_dim)
 
     # Regaussianize
-    concat[-c:], counts_image = regaussianize(concat[-c:])
+    concat[-c:], counts_image = regaussianize(
+        concat[-c:],
+        source_ids=torch.cat([ids, source], dim=1),
+        valid=torch.cat([in_bounds, hit & ~shrink_mask[0]], dim=1),
+        num_sources=h * w,
+    )
     assert counts_image.shape == (1, h, 2 * w)
 
     # Distribute Weights
@@ -1186,7 +1276,8 @@ def apply_wrap_strength_to_latents(
         delta = wrapped_latents - base_latents
         delta_low = lowpass_latent_delta(delta, delta_lowpass_kernel)
         mixed = base_latents + float(wrap_strength) * delta_low
-        return (mixed - mixed.mean()) / (mixed.std() + 1e-6)
+        mean, std = per_sample_mean_std(mixed)
+        return (mixed - mean) / (std + 1e-6)
 
     raise ValueError(
         f"Unsupported wrap injection mode {injection_mode!r}; expected 'blend' or 'lowpass_delta'."
@@ -1219,7 +1310,7 @@ class NoiseWarper:
         scale_factor=1,
         post_noise_alpha=0,
         progressive_noise_alpha=0,
-        warp_kwargs=dict(),
+        warp_kwargs: Optional[Dict] = None,
     ):
         # Some non-exhaustive input assertions
         assert isinstance(c, int) and c > 0
@@ -1236,7 +1327,7 @@ class NoiseWarper:
         self.scale_factor = scale_factor
         self.progressive_noise_alpha = progressive_noise_alpha
         self.post_noise_alpha = post_noise_alpha
-        self.warp_kwargs = warp_kwargs
+        self.warp_kwargs = dict(warp_kwargs) if warp_kwargs is not None else {}
 
         # Initialize the state
         self._state = self._noise_to_state(
@@ -1287,8 +1378,8 @@ class NoiseWarper:
         _, flowh, floww = flow.shape
 
         # Multiply the flow values by the size change
-        flow[0] *= flowh / oflowh * self.scale_factor
-        flow[1] *= floww / ofloww * self.scale_factor
+        flow[0] *= floww / ofloww
+        flow[1] *= flowh / oflowh
 
         self._state = self._warp_state(self._state, flow)
         return self
@@ -1428,7 +1519,7 @@ def generate_camera_warped_latents(
         if remainder != 0:
             pad_frames = temporal_compression - remainder
             for _ in range(pad_frames):
-                camera_matrices.append(camera_matrices[-1].copy())
+                camera_matrices.append(camera_matrices[-1].clone())
             num_frames += pad_frames
 
         block_size = temporal_compression
@@ -1760,14 +1851,13 @@ def prepare_latents_with_camera(
             item_latents = base_item_latents
         else:
             print(f"Detected camera movements for batch item {idx}: {detected_movements} | prompt={prompt_item}")
-            total_frames = len(detected_movements) * frames_per_trajectory
             item_latents = generate_camera_warped_latents(
                 trajectory=trajectory,
                 batch_size=1,
                 num_channels_latents=num_channels_latents,
                 height=height,
                 width=width,
-                num_frames=min(num_frames, total_frames),
+                num_frames=num_frames,
                 temporal_compression=vae_scale_factor_temporal,
                 noise_downtemp_interp=noise_downtemp_interp,
                 noise_downspatial_mode=noise_downspatial_mode,
@@ -1848,7 +1938,7 @@ if __name__ == '__main__':
 
     prompt = ["Camera push in, then pan left. In the Family Breakfast scene, morning sunlight gently illuminates the cozy kitchen, as the aroma of freshly brewed coffee wafts from the coffee maker while the barstools stand invitingly by the kitchen counter."]
     negative_prompt = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
-    from wan_pipeline_with_logprob import wan_pipeline_with_logprob
+    from flow_grpo.diffusers_patch.wan_pipeline_with_logprob import wan_pipeline_with_logprob
     print("prepare latents with camera")
     latents = prepare_latents_with_camera(
         prompt=prompt,

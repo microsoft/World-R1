@@ -36,15 +36,11 @@ MODEL_FAMILY="${MODEL_FAMILY:-wan}"
 if [[ "${MODEL_FAMILY}" == "cogvideox" ]]; then
   DEFAULT_MODEL_PATH="THUDM/CogVideoX1.5-5B"
   DEFAULT_TRAIN_CONFIG="config/world_r1.py:world_r1_cogvideox_5b"
-  DEFAULT_TRAIN_BATCH_SIZE="1"
-  DEFAULT_TRAIN_NUM_IMAGE_PER_PROMPT="1"
   DEFAULT_TEXT_MAX_LENGTH="226"
   DEFAULT_GUIDANCE_SCALE="6.0"
 else
   DEFAULT_MODEL_PATH=""
   DEFAULT_TRAIN_CONFIG="config/world_r1.py:world_r1_large"
-  DEFAULT_TRAIN_BATCH_SIZE="1"
-  DEFAULT_TRAIN_NUM_IMAGE_PER_PROMPT="2"
   DEFAULT_TEXT_MAX_LENGTH="512"
   DEFAULT_GUIDANCE_SCALE="5.0"
 fi
@@ -54,8 +50,8 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_DIR}/logs/world_r1}"
 OUTPUT_DIR="${OUTPUT_DIR:-}"
 RUN_NAME="${RUN_NAME:-}"
 TRAIN_CONFIG="${TRAIN_CONFIG:-${DEFAULT_TRAIN_CONFIG}}"
-TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-${DEFAULT_TRAIN_BATCH_SIZE}}"
-TRAIN_NUM_IMAGE_PER_PROMPT="${TRAIN_NUM_IMAGE_PER_PROMPT:-${DEFAULT_TRAIN_NUM_IMAGE_PER_PROMPT}}"
+TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-}"
+TRAIN_NUM_IMAGE_PER_PROMPT="${TRAIN_NUM_IMAGE_PER_PROMPT:-}"
 TRAIN_TEST_BATCH_SIZE="${TRAIN_TEST_BATCH_SIZE:-}"
 TRAIN_NUM_BATCHES_PER_EPOCH="${TRAIN_NUM_BATCHES_PER_EPOCH:-}"
 TRAIN_SAMPLE_TIME_PER_PROMPT="${TRAIN_SAMPLE_TIME_PER_PROMPT:-}"
@@ -74,10 +70,37 @@ EXTRA_TRAIN_ARGS="${EXTRA_TRAIN_ARGS:-}"
 TRAIN_VISIBLE_DEVICES="${TRAIN_VISIBLE_DEVICES:-2,3,4,5,6,7}"
 SERVER_VISIBLE_DEVICES="${SERVER_VISIBLE_DEVICES:-0,1}"
 TRAIN_MASTER_PORT="${TRAIN_MASTER_PORT:-29511}"
-SERVER_PORT="${SERVER_PORT:-18089}"
-GENERAL_REWARD_PORT="${GENERAL_REWARD_PORT:-18090}"
-SERVER_START_WAIT_SECONDS="${SERVER_START_WAIT_SECONDS:-70}"
-GENERAL_REWARD_START_WAIT_SECONDS="${GENERAL_REWARD_START_WAIT_SECONDS:-20}"
+SERVER_PORT="${SERVER_PORT:-8089}"
+GENERAL_REWARD_PORT="${GENERAL_REWARD_PORT:-8090}"
+SERVER_START_TIMEOUT_SECONDS="${SERVER_START_TIMEOUT_SECONDS:-300}"
+GENERAL_REWARD_START_TIMEOUT_SECONDS="${GENERAL_REWARD_START_TIMEOUT_SECONDS:-120}"
+
+wait_for_health() {
+  local name="$1"
+  local url="$2"
+  local pid="$3"
+  local timeout="$4"
+  local log_file="$5"
+  local elapsed=0
+
+  while [[ "${elapsed}" -lt "${timeout}" ]]; do
+    if ! kill -0 "${pid}" >/dev/null 2>&1; then
+      echo "${name} process (PID=${pid}) exited prematurely. Tail of ${log_file}:" >&2
+      tail -n 50 "${log_file}" >&2 || true
+      return 1
+    fi
+    if "${WAN_PYTHON}" -c "import urllib.request; r = urllib.request.urlopen('${url}/health', timeout=2); exit(0 if r.status == 200 else 1)" >/dev/null 2>&1; then
+      echo "${name} is healthy at ${url}/health (${elapsed}s)"
+      return 0
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+
+  echo "Timed out after ${timeout}s waiting for ${name} at ${url}/health. Tail of ${log_file}:" >&2
+  tail -n 50 "${log_file}" >&2 || true
+  return 1
+}
 
 if [[ -z "${MODEL_PATH}" ]]; then
   echo "MODEL_PATH is required for MODEL_FAMILY=${MODEL_FAMILY}. Set it to a local path or a Hugging Face repo id." >&2
@@ -124,10 +147,12 @@ CONFIG_OVERRIDES=(
   "--config.model_family=${MODEL_FAMILY}"
   "--config.text_max_length=${TRAIN_TEXT_MAX_LENGTH}"
   "--config.sample.guidance_scale=${TRAIN_GUIDANCE_SCALE}"
-  "--config.sample.train_batch_size=${TRAIN_BATCH_SIZE}"
-  "--config.train.batch_size=${TRAIN_BATCH_SIZE}"
-  "--config.sample.num_image_per_prompt=${TRAIN_NUM_IMAGE_PER_PROMPT}"
 )
+if [[ -n "${TRAIN_BATCH_SIZE}" ]]; then
+  CONFIG_OVERRIDES+=("--config.sample.train_batch_size=${TRAIN_BATCH_SIZE}")
+  CONFIG_OVERRIDES+=("--config.train.batch_size=${TRAIN_BATCH_SIZE}")
+fi
+if [[ -n "${TRAIN_NUM_IMAGE_PER_PROMPT}" ]]; then CONFIG_OVERRIDES+=("--config.sample.num_image_per_prompt=${TRAIN_NUM_IMAGE_PER_PROMPT}"); fi
 if [[ -n "${TRAIN_TEST_BATCH_SIZE}" ]]; then CONFIG_OVERRIDES+=("--config.sample.test_batch_size=${TRAIN_TEST_BATCH_SIZE}"); fi
 if [[ -n "${TRAIN_NUM_BATCHES_PER_EPOCH}" ]]; then CONFIG_OVERRIDES+=("--config.sample.num_batches_per_epoch=${TRAIN_NUM_BATCHES_PER_EPOCH}"); fi
 if [[ -n "${TRAIN_SAMPLE_TIME_PER_PROMPT}" ]]; then CONFIG_OVERRIDES+=("--config.sample.sample_time_per_prompt=${TRAIN_SAMPLE_TIME_PER_PROMPT}"); fi
@@ -157,12 +182,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+export REWARD_3D_USE_LPIPS="${REWARD_3D_USE_LPIPS:-1}"
+export REWARD_3D_SAVE_ARTIFACTS="${REWARD_3D_SAVE_ARTIFACTS:-0}"
+
 CUDA_VISIBLE_DEVICES="${SERVER_VISIBLE_DEVICES}" \
   "${WAN_PYTHON}" -u scripts/serve_reward_3d.py --port "${SERVER_PORT}" > "${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
 echo "SERVER_PID=${SERVER_PID}"
-sleep "${SERVER_START_WAIT_SECONDS}"
+wait_for_health "reward_3d" "${REWARD_3D_SERVER_URL}" "${SERVER_PID}" "${SERVER_START_TIMEOUT_SECONDS}" "${SERVER_LOG}"
 tail -n 30 "${SERVER_LOG}" || true
 
 CUDA_VISIBLE_DEVICES="${SERVER_VISIBLE_DEVICES}" \
@@ -170,7 +198,7 @@ CUDA_VISIBLE_DEVICES="${SERVER_VISIBLE_DEVICES}" \
 GENERAL_REWARD_PID=$!
 
 echo "GENERAL_REWARD_PID=${GENERAL_REWARD_PID}"
-sleep "${GENERAL_REWARD_START_WAIT_SECONDS}"
+wait_for_health "general_reward" "${GENERAL_REWARD_SERVER_URL}" "${GENERAL_REWARD_PID}" "${GENERAL_REWARD_START_TIMEOUT_SECONDS}" "${GENERAL_REWARD_LOG}"
 tail -n 30 "${GENERAL_REWARD_LOG}" || true
 
 CUDA_VISIBLE_DEVICES="${TRAIN_VISIBLE_DEVICES}" \

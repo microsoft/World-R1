@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
+"""CogVideoX LoRA inference script with optional World-R1 camera-aware noise wrapping."""
+
 import argparse
+import inspect
 import multiprocessing as mp
 import os
 import re
+import sys
 
 import torch
-from peft import PeftModel
-
 from diffusers import CogVideoXPipeline
 from diffusers.utils import export_to_video
+from peft import PeftModel
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
+
+from flow_grpo.diffusers_patch.camera_trajectory_utils import (
+    build_stepwise_delta_callback,
+    get_camera_trajectories_for_batch,
+    lowpass_latent_delta,
+    prepare_latents_with_camera,
+)
+from flow_grpo.diffusers_patch.cogvideox_pipeline_with_logprob import prepare_cogvideox_latents
 
 
 def parse_dtype(name: str) -> torch.dtype:
@@ -47,9 +61,12 @@ def load_prompts(path: str) -> list[str]:
 def slugify(text: str, max_len: int = 60) -> str:
     ascii_text = text.encode("ascii", "ignore").decode("ascii")
     cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", ascii_text).strip("_").lower()
-    if not cleaned:
-        cleaned = "prompt"
-    return cleaned[:max_len]
+    return (cleaned or "prompt")[:max_len]
+
+
+def _dtype_kwarg(loader_fn, dtype: torch.dtype) -> dict:
+    sig = inspect.signature(loader_fn)
+    return {"dtype": dtype} if "dtype" in sig.parameters else {"torch_dtype": dtype}
 
 
 def build_pipeline(
@@ -60,7 +77,9 @@ def build_pipeline(
     show_progress: bool,
     cpu_offload: bool,
 ) -> CogVideoXPipeline:
-    pipe = CogVideoXPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    pipe = CogVideoXPipeline.from_pretrained(
+        model_id, **_dtype_kwarg(CogVideoXPipeline.from_pretrained, dtype)
+    )
     pipe.set_progress_bar_config(disable=not show_progress)
     pipe.vae.enable_tiling()
     pipe.vae.enable_slicing()
@@ -80,6 +99,77 @@ def build_pipeline(
     pipe.text_encoder.eval()
     pipe.vae.eval()
     return pipe
+
+
+def _prepare_inference_camera_latents(pipe, prompt: str, args_dict: dict, device: torch.device, dtype: torch.dtype, generator):
+    wrap_strength = float(args_dict.get("wrap_strength", 0.0))
+    if not args_dict.get("use_camera_trajectory") and wrap_strength <= 0.0:
+        return None, None
+
+    effective_strength = wrap_strength if wrap_strength > 0.0 else 0.4
+    trajectories, detected, _, _ = get_camera_trajectories_for_batch(
+        [prompt],
+        batch_size=1,
+        frames_per_trajectory=args_dict["num_frames"],
+        force_camera_movement=args_dict.get("force_camera_movement"),
+    )
+    if not detected or not detected[0]:
+        return None, None
+
+    common_kwargs = dict(
+        prompt=[prompt],
+        batch_size=1,
+        num_channels_latents=pipe.transformer.config.in_channels,
+        height=args_dict["height"],
+        width=args_dict["width"],
+        num_frames=args_dict["num_frames"],
+        dtype=torch.float32,
+        device=device,
+        generator=generator,
+        vae_scale_factor_temporal=pipe.vae_scale_factor_temporal,
+        frames_per_trajectory=args_dict["num_frames"],
+        force_camera_movement=args_dict.get("force_camera_movement"),
+        noise_downspatial_mode="resize_noise",
+        noise_degradation=float(args_dict.get("noise_degradation", 0.35)),
+        noise_wrap_flow_scale=int(args_dict.get("noise_wrap_flow_scale", 16)),
+        camera_trajectories=trajectories,
+        detected_movements_batch=detected,
+    )
+    mode = args_dict.get("wrap_injection_mode", "stepwise_delta")
+    kernel = int(args_dict.get("delta_lowpass_kernel", 9))
+
+    if mode != "stepwise_delta":
+        latents = prepare_latents_with_camera(
+            **common_kwargs,
+            wrap_strength=effective_strength,
+            wrap_injection_mode=mode,
+            delta_lowpass_kernel=kernel,
+        )
+        prepared, _ = prepare_cogvideox_latents(
+            latents,
+            in_channels=pipe.transformer.config.in_channels,
+            patch_size_t=pipe.transformer.config.patch_size_t,
+        )
+        return prepared.to(device=device, dtype=dtype), None
+
+    wrapped, base = prepare_latents_with_camera(**common_kwargs, return_base_latents=True)
+    wrapped, _ = prepare_cogvideox_latents(
+        wrapped.float(),
+        in_channels=pipe.transformer.config.in_channels,
+        patch_size_t=pipe.transformer.config.patch_size_t,
+    )
+    base, _ = prepare_cogvideox_latents(
+        base.float(),
+        in_channels=pipe.transformer.config.in_channels,
+        patch_size_t=pipe.transformer.config.patch_size_t,
+    )
+    delta_low = lowpass_latent_delta(wrapped - base, kernel)
+    callback = build_stepwise_delta_callback(
+        delta_low=delta_low.to(device=device, dtype=dtype),
+        wrap_strength=effective_strength,
+        guidance_steps=int(args_dict.get("stepwise_guidance_steps", 8)),
+    )
+    return base.to(device=device, dtype=dtype), callback
 
 
 def run_inference(device_str: str, prompt_items: list[tuple[int, str]], args_dict: dict) -> None:
@@ -107,17 +197,27 @@ def run_inference(device_str: str, prompt_items: list[tuple[int, str]], args_dic
         if args_dict["seed"] is not None:
             generator = torch.Generator(device=device).manual_seed(args_dict["seed"] + idx)
 
+        latents, callback = _prepare_inference_camera_latents(
+            pipe, prompt, args_dict, device, dtype, generator
+        )
+        call_kwargs = dict(
+            prompt=prompt,
+            num_videos_per_prompt=1,
+            height=args_dict["height"],
+            width=args_dict["width"],
+            num_inference_steps=args_dict["num_steps"],
+            num_frames=args_dict["num_frames"],
+            guidance_scale=args_dict["guidance_scale"],
+            generator=generator,
+        )
+        if latents is not None:
+            call_kwargs["latents"] = latents
+        if callback is not None:
+            call_kwargs["callback_on_step_end"] = callback
+            call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
+
         with torch.no_grad():
-            video = pipe(
-                prompt=prompt,
-                num_videos_per_prompt=1,
-                height=args_dict["height"],
-                width=args_dict["width"],
-                num_inference_steps=args_dict["num_steps"],
-                num_frames=args_dict["num_frames"],
-                guidance_scale=args_dict["guidance_scale"],
-                generator=generator,
-            ).frames[0]
+            video = pipe(**call_kwargs).frames[0]
 
         slug = slugify(prompt)
         output_path = os.path.join(args_dict["out_dir"], f"{idx:04d}_{slug}.mp4")
@@ -126,10 +226,10 @@ def run_inference(device_str: str, prompt_items: list[tuple[int, str]], args_dic
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CogVideoX LoRA inference script for World-R1 release.")
+    parser = argparse.ArgumentParser(description="CogVideoX LoRA inference script for World-R1.")
     parser.add_argument("--model", default="THUDM/CogVideoX1.5-5B")
-    parser.add_argument("--lora-path", default="", help="Optional LoRA path. Use empty string to run the base model.")
-    parser.add_argument("--prompt-file", required=True, help="Text file with one prompt per line.")
+    parser.add_argument("--lora-path", default="")
+    parser.add_argument("--prompt-file", required=True)
     parser.add_argument("--out-dir", default="outputs/infer_cogvideox")
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--width", type=int, default=832)
@@ -140,13 +240,22 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--dtype", choices=["fp32", "fp16", "bf16"], default="bf16")
     parser.add_argument("--device", default="")
-    parser.add_argument(
-        "--devices",
-        default="",
-        help="Comma-separated devices for prompt-level parallelism, e.g. cuda:0,cuda:1.",
-    )
+    parser.add_argument("--devices", default="")
     parser.add_argument("--cpu-offload", action="store_true")
     parser.add_argument("--show-progress", action="store_true")
+    # World-R1 camera-aware noise wrapping flags
+    parser.add_argument("--use-camera-trajectory", action="store_true")
+    parser.add_argument("--wrap-strength", type=float, default=0.0)
+    parser.add_argument(
+        "--wrap-injection-mode",
+        choices=["stepwise_delta", "lowpass_delta", "blend"],
+        default="stepwise_delta",
+    )
+    parser.add_argument("--delta-lowpass-kernel", type=int, default=9)
+    parser.add_argument("--stepwise-guidance-steps", type=int, default=8)
+    parser.add_argument("--noise-degradation", type=float, default=0.35)
+    parser.add_argument("--noise-wrap-flow-scale", type=int, default=16)
+    parser.add_argument("--force-camera-movement", default=None)
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -176,7 +285,7 @@ def main() -> None:
         for proc in workers:
             proc.join()
             if proc.exitcode != 0:
-                raise RuntimeError(f"Worker on {proc.name} failed with exit code {proc.exitcode}.")
+                raise RuntimeError(f"Worker {proc.name} failed with exit code {proc.exitcode}.")
     else:
         device = resolve_device(args.device)
         run_inference(str(device), prompt_items, args_dict)

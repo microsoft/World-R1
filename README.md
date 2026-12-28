@@ -73,16 +73,22 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 3. Install the repository and the core runtime packages used by training and inference:
 
 ```bash
+pip install -e ".[reward,dev]"
+```
+
+Or install dependencies manually:
+
+```bash
 pip install -e .
 pip install accelerate diffusers transformers peft wandb absl-py ml-collections \
   numpy pillow imageio tqdm requests httpx flask addict omegaconf einops \
   ftfy sentencepiece protobuf scipy opencv-python huggingface_hub
 ```
 
-4. Install the extra packages used by the 3D reward stack and visualization utilities:
+4. Install the extra packages used by the 3D reward stack, HPSv2.1 scorer (`open-clip-torch`), and visualization utilities:
 
 ```bash
-pip install lpips trimesh plyfile moviepy pycolmap gsplat evo e3nn hpsv2 qwen-vl-utils
+pip install lpips trimesh plyfile moviepy pycolmap gsplat evo e3nn open-clip-torch qwen-vl-utils
 ```
 
 5. Optional acceleration packages, depending on your machine and base model setup:
@@ -110,23 +116,35 @@ A simple smoke test after setup:
 python -c "import torch, diffusers, transformers, peft, flask, lpips; print('env ok')"
 ```
 
+Run the camera, noise transport, and reward regression tests on CPU from the repository root. No model weights or running reward servers are required.
+
+```bash
+python -m unittest discover -s tests -b
+```
+
 ## Training
 
 Single-node training with local reward servers:
 
 ```bash
-MODEL_PATH=/path/to/Wan2.1-T2V-14B-Diffusers \
+MODEL_PATH=/path/to/Wan2.1-T2V-1.3B-Diffusers \
+TRAIN_CONFIG=config/world_r1.py:world_r1_fast_8gpu \
 SERVER_VISIBLE_DEVICES=0,1 \
 TRAIN_VISIBLE_DEVICES=2,3,4,5,6,7 \
 NUM_PROCESSES=6 \
 bash scripts/run_single_node.sh
 ```
 
+Preset highlights:
+- `config/world_r1.py:world_r1_fast_8gpu`: accelerated single-node recipe for `Wan2.1-T2V-1.3B` using BF16 base weights + FP32 LoRA, MixGRPO windowed SDE-ODE sampling (`sde_window_size=4`), `cfg_uncond_no_grad=True`, paired-seed baseline/periodic evaluation, automatic `best_lora/` and `final_lora/` export, and `resume_from="auto"`.
+- `config/world_r1.py:world_r1_small` / `world_r1_large` / `world_r1_cogvideox_5b`: full-horizon paper presets (`81` frames, `50` denoising steps).
+- `config/world_r1.py:world_r1_debug`: lightweight smoke-test preset.
+
 If reward servers are already running, launch training directly:
 
 ```bash
-REWARD_3D_SERVER_URL=http://127.0.0.1:18089 \
-GENERAL_REWARD_SERVER_URL=http://127.0.0.1:18090 \
+REWARD_3D_SERVER_URL=http://127.0.0.1:8089 \
+GENERAL_REWARD_SERVER_URL=http://127.0.0.1:8090 \
 MODEL_PATH=/path/to/Wan2.1-T2V-14B-Diffusers \
 NUM_PROCESSES=6 \
 bash scripts/run_training.sh
@@ -146,10 +164,11 @@ bash scripts/run_general_reward_server.sh
 Useful utilities included in this release:
 
 - `scripts/train_world_r1.py`: main RL training entry point.
-- `scripts/infer_wan_lora.py`: batch inference for WAN checkpoints or LoRAs.
+- `scripts/infer_wan_lora.py`: batch inference for WAN checkpoints or LoRAs (with optional `--use-camera-trajectory` / `--wrap-strength`).
+- `scripts/infer_cogvideox_lora.py`: batch inference for CogVideoX checkpoints or LoRAs (with optional camera-aware noise wrapping).
 - `scripts/noise_wrap_ablation.py`: visualize latent wrapping and generation effects.
-- `scripts/noise_wrap_strength_sweep.py`: sweep wrap strengths over a prompt set.
-- `scripts/serve_reward_3d.py` and `scripts/serve_general_reward.py`: reward service backends.
+- `scripts/noise_wrap_multi_prompt_suite.py`: sweep wrap strengths over a prompt set.
+- `scripts/serve_reward_3d.py` and `scripts/serve_general_reward.py`: reward service backends (expose `GET /health` and `POST /`).
 
 ## Dataset
 
