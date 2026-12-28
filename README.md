@@ -4,9 +4,8 @@
 
 <h1 align="center">Reinforcing 3D Constraints for Text-to-Video Generation</h1>
 
-<h3 align="center">ICML 2026</h3>
-
 <p align="center">
+  <a href="https://proceedings.mlr.press/v306/wang26bs.html"><img src="https://img.shields.io/badge/ICML%202026-1F4E79?style=for-the-badge" alt="ICML 2026"></a>
   <a href="https://arxiv.org/abs/2604.24764"><img src="https://img.shields.io/badge/Paper-B31B1B?style=for-the-badge&logo=arxiv&logoColor=white" alt="Paper"></a>
   <a href="https://aka.ms/world-r1"><img src="https://img.shields.io/badge/Project%20Page-000000?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Project Page"></a>
   <a href="https://huggingface.co/datasets/microsoft/World-R1"><img src="https://img.shields.io/badge/Dataset-FFD21E?style=for-the-badge&logo=huggingface&logoColor=black" alt="Dataset"></a>
